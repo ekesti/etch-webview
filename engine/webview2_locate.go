@@ -76,7 +76,7 @@ func locateWebView2With(fixedFolder, goarch string, readReg regReaderFunc) (webV
 		dll := webView2ClientDLLPath(fixed, arch)
 		if dll == "" {
 			return webView2Runtime{}, fmt.Errorf(
-				"etch-webview: WEBVIEW2_BROWSER_EXECUTABLE_FOLDER=%q does not contain a valid WebView2 Runtime (missing %s or %s)",
+				"etch-webview: WEBVIEW2_BROWSER_EXECUTABLE_FOLDER=%s does not contain a valid WebView2 Runtime (missing %s or %s)",
 				fixed, webView2BrowserExe, filepath.Join(webView2ClientDir, arch, webView2ClientDLL),
 			)
 		}
@@ -129,7 +129,7 @@ func locateWebView2With(fixedFolder, goarch string, readReg regReaderFunc) (webV
 
 	if staleDir != "" {
 		return webView2Runtime{}, fmt.Errorf(
-			"etch-webview: WebView2 Runtime registered at %q is missing or incomplete; reinstall from %s",
+			"etch-webview: WebView2 Runtime registered at %s is missing or incomplete; reinstall from %s",
 			staleDir, webView2DownloadURL,
 		)
 	}

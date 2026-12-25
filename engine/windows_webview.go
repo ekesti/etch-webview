@@ -105,8 +105,9 @@ type windowsBackend struct {
 	muteInFlight time.Time
 
 	// Background color state (protected by stateMu).
-	hasBG bool
-	bg    protocol.Background
+	transparent bool
+	hasBG       bool
+	bg          protocol.Background
 
 	// Atomic and mutex-protected getters (safe from any goroutine).
 	closed       atomic.Bool
@@ -159,8 +160,10 @@ func newWindowsBackend(win *etch.Window, opts protocol.Options, cb protocol.Call
 		if err != nil {
 			return nil, err
 		}
-		hasBG = true
-		bg = parsed
+		if !opts.Transparent {
+			hasBG = true
+			bg = parsed
+		}
 	}
 
 	zoom := opts.Zoom
@@ -201,6 +204,7 @@ func newWindowsBackend(win *etch.Window, opts protocol.Options, cb protocol.Call
 		userScripts:   slices.Clone(opts.UserScripts),
 		htmlDocs:      make(map[string]string),
 		htmlFilters:   make(map[string]struct{}),
+		transparent:   opts.Transparent,
 		hasBG:         hasBG,
 		bg:            bg,
 		asyncWaiters:  make(map[uint64]chan wv2AsyncResult),
@@ -579,15 +583,13 @@ func (b *windowsBackend) applyBackgroundMain() {
 	defer comRelease(ctl2)
 
 	b.stateMu.RLock()
-	hasBG, bg := b.hasBG, b.bg
+	transparent, hasBG, bg := b.transparent, b.hasBG, b.bg
 	b.stateMu.RUnlock()
 
 	// COREWEBVIEW2_COLOR is struct { BYTE A, R, G, B }. WebView2 only permits
 	// A == 0 (transparent) or A == 255 (opaque).
 	var packed uint32 = 0xFFFFFFFF
 	switch {
-	case b.opts.Transparent:
-		packed = 0
 	case hasBG:
 		c := bg.Resolve(isWindowsDarkTheme())
 		if c.A == 0 {
@@ -595,6 +597,8 @@ func (b *windowsBackend) applyBackgroundMain() {
 		} else {
 			packed = 0xFF | uint32(c.R)<<8 | uint32(c.G)<<16 | uint32(c.B)<<24
 		}
+	case transparent:
+		packed = 0
 	}
 	comCall(ctl2, ctl2PutDefaultBackgroundColor, uintptr(packed))
 }
@@ -1488,8 +1492,9 @@ func (b *windowsBackend) SetBackgroundColor(color string) error {
 		return protocol.ErrClosed
 	}
 	var (
-		hasBG bool
-		bg    protocol.Background
+		hasBG       bool
+		bg          protocol.Background
+		transparent = b.opts.Transparent
 	)
 	if color != "" {
 		parsed, err := protocol.ParseBackground(color)
@@ -1498,8 +1503,10 @@ func (b *windowsBackend) SetBackgroundColor(color string) error {
 		}
 		hasBG = true
 		bg = parsed
+		transparent = !parsed.Adaptive && parsed.Light.IsTransparent()
 	}
 	b.stateMu.Lock()
+	b.transparent = transparent
 	b.hasBG = hasBG
 	b.bg = bg
 	b.stateMu.Unlock()

@@ -1,0 +1,695 @@
+//go:build windows && (amd64 || arm64)
+
+package engine
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image/png"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"ekesti.dev/etch"
+	etchwin "ekesti.dev/etch/native/windows"
+	"ekesti.dev/etch/ui"
+
+	"ekesti.dev/etch-webview/bridge"
+	"ekesti.dev/etch-webview/protocol"
+)
+
+func TestMain(m *testing.M) {
+	etch.App.SetName("EtchWebViewWinTest")
+	etch.App.OnWindowAllClosed(func() {})
+
+	var exitCode int
+	etch.App.WhenReady(func() {
+		go func() {
+			exitCode = m.Run()
+			etch.App.Quit()
+		}()
+	})
+
+	if err := etch.App.Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "etch.App.Run: %v\n", err)
+		os.Exit(1)
+	}
+	os.Exit(exitCode)
+}
+
+func TestWindowsProbe(t *testing.T) {
+	info := Probe()
+	if info.Engine != "WebView2" {
+		t.Fatalf("Probe().Engine = %q, want %q", info.Engine, "WebView2")
+	}
+	if info.InlineMode != "native-view" {
+		t.Fatalf("Probe().InlineMode = %q, want %q", info.InlineMode, "native-view")
+	}
+	if !info.Available {
+		t.Fatalf("Probe().Available = false (hint: %s); expected installed WebView2 Runtime", info.InstallHint)
+	}
+	if info.Version == "" {
+		t.Fatalf("Probe().Version is empty; expected detected runtime version")
+	}
+	t.Logf("Detected WebView2 Runtime version %s", info.Version)
+}
+
+func newTestWindow(t *testing.T, show bool) (*etch.Window, *ui.State[*etch.NativeView]) {
+	t.Helper()
+	nvState := ui.NewState[*etch.NativeView](nil)
+	root := ui.New(func(c *ui.Ctx) {
+		nv := nvState.Get(c)
+		ui.Box(c).Fill().Body(func() {
+			if nv != nil && !nv.IsDestroyed() {
+				ui.NativeView(c, nv).Fill()
+			}
+		})
+	})
+
+	win, err := etch.NewWindow(etch.WindowOptions{
+		Title:         "EtchWebView2Test",
+		Width:         320,
+		Height:        240,
+		Position:      &etch.Point{X: 16, Y: 16},
+		Hidden:        true,
+		Frameless:     true,
+		DisableShadow: true,
+		SkipTaskbar:   true,
+		Content:       root.Content(),
+	})
+	if err != nil {
+		t.Fatalf("etch.NewWindow: %v", err)
+	}
+	if show {
+		win.ShowInactive()
+	}
+	t.Cleanup(func() {
+		nvState.Set(nil)
+		win.Destroy()
+	})
+	return win, nvState
+}
+
+func waitSignal(t *testing.T, ch <-chan string, timeout time.Duration, desc string) string {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(timeout):
+		t.Fatalf("timed out after %v waiting for %s", timeout, desc)
+		return ""
+	}
+}
+
+func waitCond(t *testing.T, timeout time.Duration, desc string, fn func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if fn() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out after %v waiting for %s", timeout, desc)
+}
+
+func TestWindowsWebView2LiveSuite(t *testing.T) {
+	if !Probe().Available {
+		t.Skip("WebView2 runtime unavailable")
+	}
+
+	win, nvState := newTestWindow(t, true)
+	if !win.SupportsEmbeddedViews() {
+		t.Fatal("expected SupportsEmbeddedViews() == true on Windows DirectComposition")
+	}
+
+	t.Run("HTML_EvalResult_CapturePNG_Background", func(t *testing.T) {
+		loadFinished := make(chan string, 8)
+		titleChanged := make(chan string, 8)
+		var sawStarted, sawCommitted atomic.Bool
+
+		be, err := New(win, protocol.Options{
+			DataDir:         t.TempDir(),
+			BackgroundColor: "#102030",
+			HTML:            `<!doctype html><html><head><title>Hello Etch</title><style>html,body{margin:0;padding:0;width:100%;height:100%;background:#00ff00;}</style></head><body></body></html>`,
+		}, protocol.Callbacks{
+			OnLoadChanged: func(ev protocol.LoadEvent) {
+				switch ev.State {
+				case protocol.LoadStarted:
+					sawStarted.Store(true)
+				case protocol.LoadCommitted:
+					sawCommitted.Store(true)
+				case protocol.LoadFinished:
+					select {
+					case loadFinished <- ev.URL:
+					default:
+					}
+				}
+			},
+			OnTitleChanged: func(title string) {
+				select {
+				case titleChanged <- title:
+				default:
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("engine.New: %v", err)
+		}
+		defer be.Close()
+		nvState.Set(be.NativeView())
+		defer nvState.Set(nil)
+
+		waitSignal(t, loadFinished, 15*time.Second, "initial HTML LoadFinished")
+		waitCond(t, 5*time.Second, "Title() == Hello Etch", func() bool {
+			return be.Title() == "Hello Etch"
+		})
+		if !sawStarted.Load() || !sawCommitted.Load() {
+			t.Fatalf("expected LoadStarted and LoadCommitted events (started=%v committed=%v)", sawStarted.Load(), sawCommitted.Load())
+		}
+		if be.IsLoading() {
+			t.Fatal("expected IsLoading() == false after LoadFinished")
+		}
+
+		// Sync + async EvalResult + exception + syntax error + main-thread EvalResult.
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		for _, tc := range []struct {
+			js   string
+			want string
+		}{
+			{"1 + 2", "3"},
+			{`"hello"`, `"hello"`},
+			{"({a: 1, b: true})", `{"a":1,"b":true}`},
+			{"undefined", "null"},
+			{"null", "null"},
+			{"Promise.resolve(42)", "42"},
+			{"document.title", `"Hello Etch"`},
+		} {
+			got, err := be.EvalResult(ctx, tc.js)
+			if err != nil {
+				t.Fatalf("EvalResult(%q) error: %v", tc.js, err)
+			}
+			if got != tc.want {
+				t.Fatalf("EvalResult(%q) = %q, want %q", tc.js, got, tc.want)
+			}
+		}
+
+		if _, err := be.EvalResult(ctx, `throw new Error("boom-test")`); !errors.Is(err, protocol.ErrEvalFailed) || !strings.Contains(err.Error(), "boom-test") {
+			t.Fatalf("EvalResult(throw) = %v, want ErrEvalFailed containing boom-test", err)
+		}
+		if _, err := be.EvalResult(ctx, `(((`); !errors.Is(err, protocol.ErrEvalFailed) {
+			t.Fatalf("EvalResult(syntax error) = %v, want ErrEvalFailed", err)
+		}
+
+		// Main-thread EvalResult must not deadlock (exercises nested Win32 pump).
+		var mainRes string
+		var mainErr error
+		etch.RunOnMain(func() {
+			mainRes, mainErr = be.EvalResult(ctx, "20 + 22")
+		})
+		if mainErr != nil || mainRes != "42" {
+			t.Fatalf("main-thread EvalResult = (%q, %v), want (\"42\", nil)", mainRes, mainErr)
+		}
+
+		// Cancelled context returns immediately.
+		canceledCtx, cancelNow := context.WithCancel(context.Background())
+		cancelNow()
+		if _, err := be.EvalResult(canceledCtx, "1"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("EvalResult(canceled) = %v, want context.Canceled", err)
+		}
+
+		// BackgroundColor validation + live update (including Transparent -> opaque transition).
+		if err := be.SetBackgroundColor("not-a-color"); !errors.Is(err, protocol.ErrInvalidColor) {
+			t.Fatalf("SetBackgroundColor(invalid) = %v, want ErrInvalidColor", err)
+		}
+		if err := be.SetBackgroundColor("#223344"); err != nil {
+			t.Fatalf("SetBackgroundColor(#223344): %v", err)
+		}
+		if err := be.SetBackgroundColor("transparent"); err != nil {
+			t.Fatalf("SetBackgroundColor(transparent): %v", err)
+		}
+		if err := be.SetBackgroundColor("#102030"); err != nil {
+			t.Fatalf("SetBackgroundColor(#102030): %v", err)
+		}
+
+		// Wait two animation frames so WebView2 presents the green page, then verify CapturePNG pixels!
+		if _, err := be.EvalResult(ctx, `new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))`); err != nil {
+			t.Fatalf("wait RAF: %v", err)
+		}
+		pngBytes, err := be.CapturePNG(ctx)
+		if err != nil {
+			t.Fatalf("CapturePNG: %v", err)
+		}
+		img, err := png.Decode(bytes.NewReader(pngBytes))
+		if err != nil {
+			t.Fatalf("png.Decode(%d bytes): %v", len(pngBytes), err)
+		}
+		b := img.Bounds()
+		if b.Dx() < 100 || b.Dy() < 100 {
+			t.Fatalf("CapturePNG size = %dx%d, want >= 100x100", b.Dx(), b.Dy())
+		}
+		r, g, bl, a := img.At(b.Min.X+b.Dx()/2, b.Min.Y+b.Dy()/2).RGBA()
+		r8, g8, b8, a8 := uint8(r>>8), uint8(g>>8), uint8(bl>>8), uint8(a>>8)
+		// Account for wide-gamut/ICC display color management (e.g. sRGB #00ff00 -> Display-P3 ~rgba(108,250,61,255)).
+		if g8 < 200 || int(g8)-int(r8) < 100 || int(g8)-int(b8) < 100 || a8 < 200 {
+			t.Fatalf("CapturePNG center pixel = rgba(%d,%d,%d,%d), want dominant green (#00ff00)", r8, g8, b8, a8)
+		}
+		t.Logf("CapturePNG verified %dx%d PNG (green), center pixel rgba(%d,%d,%d,%d)", b.Dx(), b.Dy(), r8, g8, b8, a8)
+
+		// Dynamically flip DOM background to blue and confirm CapturePNG reflects the new frame.
+		if _, err := be.EvalResult(ctx, `new Promise(r => { document.documentElement.style.background = document.body.style.background = "#0000ff"; requestAnimationFrame(() => requestAnimationFrame(() => r(true))); })`); err != nil {
+			t.Fatalf("flip background to blue: %v", err)
+		}
+		pngBlue, err := be.CapturePNG(ctx)
+		if err != nil {
+			t.Fatalf("CapturePNG(blue): %v", err)
+		}
+		imgBlue, err := png.Decode(bytes.NewReader(pngBlue))
+		if err != nil {
+			t.Fatalf("png.Decode(blue): %v", err)
+		}
+		bb := imgBlue.Bounds()
+		br, bg, bbl, ba := imgBlue.At(bb.Min.X+bb.Dx()/2, bb.Min.Y+bb.Dy()/2).RGBA()
+		br8, bg8, bb8, ba8 := uint8(br>>8), uint8(bg>>8), uint8(bbl>>8), uint8(ba>>8)
+		if bb8 < 200 || int(bb8)-int(br8) < 100 || int(bb8)-int(bg8) < 100 || ba8 < 200 {
+			t.Fatalf("CapturePNG blue center pixel = rgba(%d,%d,%d,%d), want dominant blue (#0000ff)", br8, bg8, bb8, ba8)
+		}
+		t.Logf("CapturePNG verified %dx%d PNG (blue), center pixel rgba(%d,%d,%d,%d)", bb.Dx(), bb.Dy(), br8, bg8, bb8, ba8)
+
+		// Verify OnVisualChanged DWM device-loss rebind works cleanly without breaking rendering.
+		wb := be.(*windowsBackend)
+		handles, ok := etchwin.EmbeddedViewHandles(be.NativeView())
+		if !ok || handles.Visual == 0 {
+			t.Fatalf("EmbeddedViewHandles = (%+v, %v), want non-zero Visual", handles, ok)
+		}
+		del := &windowsEmbedDelegate{b: wb}
+		etch.RunOnMain(func() {
+			del.OnVisualChanged(handles.DCompDevice, handles.Visual)
+			if !del.OnMouse(wmMouseMove, 0, 0, 10, 10) {
+				t.Errorf("OnMouse(WM_MOUSEMOVE) = false, want true")
+			}
+			if !del.OnMouse(wmMouseLeave, 0, 0, 0, 0) {
+				t.Errorf("OnMouse(WM_MOUSELEAVE) = false, want true")
+			}
+			del.Focus()
+			del.TabInto(false)
+			del.TabInto(true)
+			del.DragLeave()
+			_, _ = del.Cursor()
+		})
+	})
+
+	t.Run("CustomScheme_BridgeRPC_Navigation_Zoom_Mute_ClearData", func(t *testing.T) {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/index.html", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<!doctype html>
+<html>
+<head><title>Scheme Page 1</title></head>
+<body>
+<script>
+window.__etchWebView.handle("multiply", function(p) {
+	return { product: p.a * p.b };
+});
+window.__etchEvents = [];
+window.__etchWebView.on("ping", function(payload) {
+	window.__etchEvents.push(payload);
+	window.__etchWebView.emit("pong", { seen: payload.msg });
+});
+</script>
+</body>
+</html>`))
+		})
+		mux.HandleFunc("/page2.html", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<!doctype html><html><head><title>Scheme Page 2</title></head><body>page2</body></html>`))
+		})
+		mux.HandleFunc("/api/data", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Etch-Custom", "verified")
+			_, _ = w.Write([]byte(`{"ok":true,"path":"` + r.URL.Path + `"}`))
+		})
+
+		var be Backend
+		br, err := bridge.New(bridge.Config{
+			TrustedOrigins: []string{"app://localhost"},
+			SendJS: func(js string) error {
+				if be == nil {
+					return protocol.ErrClosed
+				}
+				return be.Eval(js)
+			},
+		})
+		if err != nil {
+			t.Fatalf("bridge.New: %v", err)
+		}
+		defer br.Close()
+
+		type addReq struct {
+			A int `json:"a"`
+			B int `json:"b"`
+		}
+		type addResp struct {
+			Sum int `json:"sum"`
+		}
+		bridge.BindFunc(br, "add", func(_ context.Context, req addReq) (addResp, error) {
+			return addResp{Sum: req.A + req.B}, nil
+		})
+
+		pongCh := make(chan string, 4)
+		unsubPong := bridge.OnEvent(br, "pong", func(_ context.Context, p struct {
+			Seen string `json:"seen"`
+		}) {
+			pongCh <- p.Seen
+		})
+		defer unsubPong()
+
+		loadCh := make(chan string, 16)
+		urlCh := make(chan string, 16)
+		newWinCh := make(chan string, 4)
+		var navMu sync.Mutex
+		var blockedSeen bool
+
+		be, err = New(win, protocol.Options{
+			DataDir:           t.TempDir(),
+			URL:               "app://localhost/index.html",
+			ScrollToContainer: true,
+			UserScripts: []protocol.UserScript{
+				{
+					Source:        br.InitScript(),
+					InjectionTime: protocol.InjectDocumentStart,
+					Internal:      true,
+				},
+			},
+			Schemes: []protocol.SchemeHandler{
+				{Scheme: "app", Handler: mux},
+			},
+		}, protocol.Callbacks{
+			OnNavigation: func(ev protocol.NavigationEvent) protocol.NavigationDecision {
+				if strings.Contains(ev.URL, "/blocked") {
+					navMu.Lock()
+					blockedSeen = true
+					navMu.Unlock()
+					return protocol.NavigationCancel
+				}
+				return protocol.NavigationAllow
+			},
+			OnNewWindow: func(ev protocol.NewWindowEvent) {
+				select {
+				case newWinCh <- ev.URL:
+				default:
+				}
+			},
+			OnURLChanged: func(u string) {
+				select {
+				case urlCh <- u:
+				default:
+				}
+			},
+			OnLoadChanged: func(ev protocol.LoadEvent) {
+				if ev.State == protocol.LoadFinished {
+					select {
+					case loadCh <- ev.URL:
+					default:
+					}
+				}
+			},
+			OnMessage: func(ev protocol.MessageEvent) {
+				go func() {
+					_ = br.HandleRawMessage(context.Background(), ev)
+				}()
+			},
+		})
+		if err != nil {
+			t.Fatalf("engine.New(custom scheme): %v", err)
+		}
+		defer be.Close()
+		nvState.Set(be.NativeView())
+		defer nvState.Set(nil)
+
+		gotURL := waitSignal(t, loadCh, 15*time.Second, "app://localhost/index.html load")
+		if gotURL != "app://localhost/index.html" {
+			t.Fatalf("loaded URL = %q, want app://localhost/index.html", gotURL)
+		}
+		if be.URL() != "app://localhost/index.html" {
+			t.Fatalf("be.URL() = %q, want app://localhost/index.html", be.URL())
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		// Verify secure custom scheme origin & fetch() from page.
+		sec, err := be.EvalResult(ctx, `({secure: window.isSecureContext, origin: location.origin})`)
+		if err != nil {
+			t.Fatalf("EvalResult(secure/origin): %v", err)
+		}
+		var secInfo struct {
+			Secure bool   `json:"secure"`
+			Origin string `json:"origin"`
+		}
+		if err := json.Unmarshal([]byte(sec), &secInfo); err != nil {
+			t.Fatalf("unmarshal secInfo %q: %v", sec, err)
+		}
+		if !secInfo.Secure || secInfo.Origin != "app://localhost" {
+			t.Fatalf("custom scheme context = %+v, want {Secure:true Origin:app://localhost}", secInfo)
+		}
+
+		fetchRes, err := be.EvalResult(ctx, `(async () => {
+			const r = await fetch("app://localhost/api/data");
+			return { status: r.status, hdr: r.headers.get("X-Etch-Custom"), data: await r.json() };
+		})()`)
+		if err != nil {
+			t.Fatalf("EvalResult(fetch app://): %v", err)
+		}
+		if !strings.Contains(fetchRes, `"status":200`) || !strings.Contains(fetchRes, `"hdr":"verified"`) || !strings.Contains(fetchRes, `"ok":true`) {
+			t.Fatalf("fetch app://api/data = %s", fetchRes)
+		}
+
+		// Verify JS -> Go RPC (bridge.BindFunc).
+		rpcRes, err := be.EvalResult(ctx, `window.__etchWebView.invoke("add", {a: 17, b: 25})`)
+		if err != nil {
+			t.Fatalf("JS->Go invoke(add): %v", err)
+		}
+		if rpcRes != `{"sum":42}` {
+			t.Fatalf("JS->Go invoke(add) = %q, want {\"sum\":42}", rpcRes)
+		}
+
+		// Verify Go -> JS RPC (bridge.Invoke).
+		type multResp struct {
+			Product int `json:"product"`
+		}
+		mRes, err := bridge.Invoke[multResp](ctx, br, "multiply", map[string]int{"a": 6, "b": 7})
+		if err != nil {
+			t.Fatalf("Go->JS Invoke(multiply): %v", err)
+		}
+		if mRes.Product != 42 {
+			t.Fatalf("Go->JS Invoke(multiply) = %+v, want {Product:42}", mRes)
+		}
+
+		// Verify Go -> JS Emit + JS -> Go OnEvent round-trip.
+		if err := br.Emit("ping", map[string]string{"msg": "hello-win"}); err != nil {
+			t.Fatalf("bridge.Emit: %v", err)
+		}
+		if seen := waitSignal(t, pongCh, 5*time.Second, "pong event"); seen != "hello-win" {
+			t.Fatalf("pong seen = %q, want hello-win", seen)
+		}
+
+		// Verify ScrollToContainer wheel delegation: normal wheel returns false,
+		// touchpad pinch (MK_CONTROL + fractional delta) returns true.
+		wb := be.(*windowsBackend)
+		del := &windowsEmbedDelegate{b: wb}
+		etch.RunOnMain(func() {
+			if del.OnMouse(wmMouseWheel, 0, uint32(120), 20, 20) {
+				t.Errorf("OnMouse(WM_MOUSEWHEEL) with ScrollToContainer=true returned true, want false")
+			}
+			if !del.OnMouse(wmMouseWheel, mkControl, uint32(20), 20, 20) {
+				t.Errorf("OnMouse(pinch WM_MOUSEWHEEL) returned false, want true")
+			}
+		})
+
+		// Verify SetUserScripts preserves Internal bridge script and injects new script.
+		if err := be.SetUserScripts([]protocol.UserScript{{
+			Source:        `window.__customUserScriptRan = 123;`,
+			InjectionTime: protocol.InjectDocumentStart,
+		}}); err != nil {
+			t.Fatalf("SetUserScripts: %v", err)
+		}
+
+		// Navigate to page2, verify navigation allow + user script + bridge preservation + history!
+		if err := be.LoadURL("app://localhost/page2.html"); err != nil {
+			t.Fatalf("LoadURL(page2): %v", err)
+		}
+		if u := waitSignal(t, loadCh, 10*time.Second, "page2 load"); u != "app://localhost/page2.html" {
+			t.Fatalf("page2 URL = %q", u)
+		}
+		usVal, err := be.EvalResult(ctx, `({us: window.__customUserScriptRan, hasBridge: !!window.__etchWebView})`)
+		if err != nil {
+			t.Fatalf("EvalResult(userScript/bridge): %v", err)
+		}
+		var usOut struct {
+			US        int  `json:"us"`
+			HasBridge bool `json:"hasBridge"`
+		}
+		if err := json.Unmarshal([]byte(usVal), &usOut); err != nil || usOut.US != 123 || !usOut.HasBridge {
+			t.Fatalf("user script + preserved bridge = %s (parsed=%+v, err=%v)", usVal, usOut, err)
+		}
+
+		// Verify NavigationCancel keeps us on page2.
+		if err := be.LoadURL("app://localhost/blocked"); err != nil {
+			t.Fatalf("LoadURL(blocked): %v", err)
+		}
+		waitCond(t, 5*time.Second, "OnNavigation cancel invoked", func() bool {
+			navMu.Lock()
+			defer navMu.Unlock()
+			return blockedSeen
+		})
+		time.Sleep(150 * time.Millisecond)
+		if be.URL() != "app://localhost/page2.html" {
+			t.Fatalf("URL after cancelled navigation = %q, want page2.html", be.URL())
+		}
+
+		// Verify GoBack / GoForward history.
+		waitCond(t, 5*time.Second, "CanGoBack() == true", be.CanGoBack)
+		if err := be.GoBack(); err != nil {
+			t.Fatalf("GoBack: %v", err)
+		}
+		if u := waitSignal(t, loadCh, 10*time.Second, "GoBack to index.html"); u != "app://localhost/index.html" {
+			t.Fatalf("GoBack URL = %q", u)
+		}
+		waitCond(t, 5*time.Second, "CanGoForward() == true", be.CanGoForward)
+		if err := be.GoForward(); err != nil {
+			t.Fatalf("GoForward: %v", err)
+		}
+		if u := waitSignal(t, loadCh, 10*time.Second, "GoForward to page2.html"); u != "app://localhost/page2.html" {
+			t.Fatalf("GoForward URL = %q", u)
+		}
+
+		// Verify OnNewWindow intercepts window.open.
+		if err := be.Eval(`window.open("app://localhost/popup", "_blank")`); err != nil {
+			t.Fatalf("Eval(window.open): %v", err)
+		}
+		if pop := waitSignal(t, newWinCh, 5*time.Second, "OnNewWindow"); pop != "app://localhost/popup" {
+			t.Fatalf("OnNewWindow URL = %q, want app://localhost/popup", pop)
+		}
+
+		// Verify Zoom, Mute, DevTools, and ClearBrowsingData.
+		if err := be.SetZoom(1.5); err != nil {
+			t.Fatalf("SetZoom(1.5): %v", err)
+		}
+		if z := be.Zoom(); z != 1.5 {
+			t.Fatalf("Zoom() = %v, want 1.5", z)
+		}
+		if err := be.SetZoom(1.0); err != nil {
+			t.Fatalf("SetZoom(1.0): %v", err)
+		}
+
+		if err := be.SetMuted(true); err != nil {
+			t.Fatalf("SetMuted(true): %v", err)
+		}
+		if !be.IsMuted() {
+			t.Fatal("IsMuted() = false, want true")
+		}
+		if err := be.SetMuted(false); err != nil {
+			t.Fatalf("SetMuted(false): %v", err)
+		}
+		if be.IsMuted() {
+			t.Fatal("IsMuted() = true, want false")
+		}
+
+		if err := be.OpenDevTools(); !errors.Is(err, protocol.ErrUnsupported) {
+			t.Fatalf("OpenDevTools(DevTools=false) = %v, want ErrUnsupported", err)
+		}
+		if err := be.CloseDevTools(); !errors.Is(err, protocol.ErrUnsupported) {
+			t.Fatalf("CloseDevTools() = %v, want ErrUnsupported", err)
+		}
+		if err := be.ClearBrowsingData(ctx); err != nil {
+			t.Fatalf("ClearBrowsingData: %v", err)
+		}
+	})
+
+	t.Run("Ephemeral_EarlyClose_And_ZeroLeak", func(t *testing.T) {
+		// Early close cancels queued pre-ready EvalResult with ErrClosed.
+		closedCh := make(chan struct{}, 1)
+		early, err := New(win, protocol.Options{
+			Ephemeral:   true,
+			Transparent: true,
+			DataDir:     t.TempDir(),
+		}, protocol.Callbacks{
+			OnClosed: func() {
+				select {
+				case closedCh <- struct{}{}:
+				default:
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("New(ephemeral): %v", err)
+		}
+		evalErrCh := make(chan error, 1)
+		go func() {
+			_, err := early.EvalResult(context.Background(), "1+1")
+			evalErrCh <- err
+		}()
+		time.Sleep(15 * time.Millisecond)
+		if err := early.Close(); err != nil {
+			t.Fatalf("early.Close: %v", err)
+		}
+		select {
+		case err := <-evalErrCh:
+			if !errors.Is(err, protocol.ErrClosed) {
+				t.Fatalf("pre-ready EvalResult after Close = %v, want ErrClosed", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("pre-ready EvalResult hung after Close()")
+		}
+		select {
+		case <-closedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("OnClosed callback did not fire")
+		}
+		if !early.IsClosed() {
+			t.Fatal("IsClosed() = false after Close()")
+		}
+
+		// Create/close lifecycle loop proving zero leaked COM handlers.
+		sharedDir := t.TempDir()
+		baseline := activeCOMHandlerCount()
+		for i := range 3 {
+			loaded := make(chan string, 4)
+			be, err := New(win, protocol.Options{
+				DataDir:   sharedDir,
+				Ephemeral: true,
+				HTML:      fmt.Sprintf(`<!doctype html><html><title>Iter %d</title><body>%d</body></html>`, i, i),
+			}, protocol.Callbacks{
+				OnLoadChanged: func(ev protocol.LoadEvent) {
+					if ev.State == protocol.LoadFinished {
+						select {
+						case loaded <- ev.URL:
+						default:
+						}
+					}
+				},
+			})
+			if err != nil {
+				t.Fatalf("iter %d New: %v", i, err)
+			}
+			waitSignal(t, loaded, 15*time.Second, fmt.Sprintf("iter %d load", i))
+			if err := be.Close(); err != nil {
+				t.Fatalf("iter %d Close: %v", i, err)
+			}
+		}
+		waitCond(t, 5*time.Second, "COM handlers released back to baseline", func() bool {
+			return activeCOMHandlerCount() <= baseline
+		})
+		t.Logf("COM handler leak check passed (baseline=%d, after=%d)", baseline, activeCOMHandlerCount())
+	})
+}
