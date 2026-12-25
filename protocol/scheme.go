@@ -93,10 +93,137 @@ func ClampOpenRange(rangeHeader string, maxBytes int64) string {
 	return "bytes=" + first + "-" + strconv.FormatInt(start+maxBytes-1, 10)
 }
 
+const maxSchemeRedirects = 5
+
+type schemeRedirectKey struct {
+	method string
+	url    string
+}
+
+type schemeRedirectState struct {
+	origScheme string
+	hops       int
+	visited    map[schemeRedirectKey]bool
+}
+
+func newSchemeRedirectState(method string, u *url.URL) *schemeRedirectState {
+	origScheme := ""
+	if u != nil {
+		origScheme = strings.ToLower(u.Scheme)
+	}
+	st := &schemeRedirectState{
+		origScheme: origScheme,
+		visited:    make(map[schemeRedirectKey]bool, 4),
+	}
+	if u != nil {
+		st.visited[schemeRedirectKey{method: method, url: canonicalRedirectURL(u)}] = true
+	}
+	return st
+}
+
+func canonicalRedirectURL(u *url.URL) string {
+	cp := *u
+	cp.Scheme = strings.ToLower(cp.Scheme)
+	cp.Host = strings.ToLower(cp.Host)
+	cp.Fragment = ""
+	cp.RawFragment = ""
+	return cp.String()
+}
+
+func isRedirectStatus(code int) bool {
+	switch code {
+	case http.StatusMovedPermanently,
+		http.StatusFound,
+		http.StatusSeeOther,
+		http.StatusTemporaryRedirect,
+		http.StatusPermanentRedirect:
+		return true
+	}
+	return false
+}
+
+// resolveRedirect determines whether a handler response should be followed
+// in-process for a same-scheme/relative redirect. Cross-scheme redirects,
+// missing Location headers, and malformed targets are returned as-is (follow=false,
+// err=nil). Redirect loops and chains exceeding maxSchemeRedirects fail with an
+// error wrapping ErrTooManyRedirects.
+func (st *schemeRedirectState) resolveRedirect(currReq SchemeRequest, currURL *url.URL, status int, hdr http.Header) (SchemeRequest, bool, error) {
+	if st == nil || currURL == nil || !isRedirectStatus(status) {
+		return SchemeRequest{}, false, nil
+	}
+	loc := strings.TrimSpace(hdr.Get("Location"))
+	if loc == "" {
+		return SchemeRequest{}, false, nil
+	}
+	nextURL, err := currURL.Parse(loc)
+	if err != nil {
+		return SchemeRequest{}, false, nil
+	}
+	nextURL.Fragment = ""
+	nextURL.RawFragment = ""
+	if !strings.EqualFold(nextURL.Scheme, st.origScheme) {
+		return SchemeRequest{}, false, nil
+	}
+
+	method := strings.ToUpper(strings.TrimSpace(currReq.Method))
+	if method == "" {
+		method = http.MethodGet
+	}
+	var nextHdr http.Header
+	if currReq.Header != nil {
+		nextHdr = currReq.Header.Clone()
+	}
+	nextBody := currReq.Body
+	stripBody := false
+
+	switch status {
+	case http.StatusSeeOther:
+		if method != http.MethodGet && method != http.MethodHead {
+			method = http.MethodGet
+			stripBody = true
+		}
+	case http.StatusMovedPermanently, http.StatusFound:
+		if method == http.MethodPost {
+			method = http.MethodGet
+			stripBody = true
+		}
+	case http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		// Preserve method and body per RFC 9110.
+	}
+
+	if stripBody {
+		nextBody = nil
+		if nextHdr != nil {
+			nextHdr.Del("Content-Length")
+			nextHdr.Del("Content-Type")
+			nextHdr.Del("Content-Encoding")
+			nextHdr.Del("Transfer-Encoding")
+		}
+	}
+
+	key := schemeRedirectKey{method: method, url: canonicalRedirectURL(nextURL)}
+	if st.visited[key] {
+		return SchemeRequest{}, false, fmt.Errorf("%w: redirect cycle to %s", ErrTooManyRedirects, nextURL.String())
+	}
+	if st.hops >= maxSchemeRedirects {
+		return SchemeRequest{}, false, fmt.Errorf("%w: exceeded %d hops", ErrTooManyRedirects, maxSchemeRedirects)
+	}
+	st.hops++
+	st.visited[key] = true
+
+	return SchemeRequest{
+		Method: method,
+		URL:    nextURL.String(),
+		Header: nextHdr,
+		Body:   nextBody,
+	}, true, nil
+}
+
 // ServeSchemeRequest executes handler for req off the OS main thread and
 // returns a fully populated SchemeResponse with status code, headers, MIME
-// detection, optional single byte-range slicing (if the handler returned 200 OK
-// to a Range request), and panic recovery.
+// detection, bounded same-scheme/relative redirect following, optional single
+// byte-range slicing (if the handler returned 200 OK to a Range request), and
+// panic recovery.
 //
 // Callers MUST invoke ServeSchemeRequest on a worker goroutine (never blocking
 // the AppKit/Win32/GLib main loop) and marshal the returned SchemeResponse back
@@ -108,7 +235,8 @@ func ServeSchemeRequest(ctx context.Context, handler http.Handler, req SchemeReq
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	httpReq, u, err := buildSchemeHTTPRequest(ctx, req)
+	currReq := req
+	httpReq, u, err := buildSchemeHTTPRequest(ctx, currReq)
 	if err != nil {
 		return nil, err
 	}
@@ -125,87 +253,107 @@ func ServeSchemeRequest(ctx context.Context, handler http.Handler, req SchemeReq
 		}, nil
 	}
 
-	rec := newBufferedResponseWriter(u.Path)
-	var panicErr error
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				panicErr = fmt.Errorf("etch-webview: scheme handler panic: %v", r)
-			}
-		}()
-		handler.ServeHTTP(rec, httpReq)
-	}()
-
-	if panicErr != nil {
-		hdr := make(http.Header)
-		hdr.Set("Content-Type", "text/plain; charset=utf-8")
-		body := []byte("500 internal server error\n")
-		hdr.Set("Content-Length", strconv.Itoa(len(body)))
-		return &SchemeResponse{
-			StatusCode: http.StatusInternalServerError,
-			StatusText: http.StatusText(http.StatusInternalServerError),
-			Header:     hdr,
-			Body:       body,
-		}, panicErr
-	}
-	if ctx.Err() != nil && !rec.wroteHeader && rec.body.Len() == 0 {
-		return nil, ctx.Err()
-	}
-
-	status := rec.status
-	if status == 0 {
-		status = http.StatusOK
-	}
-	hdr := rec.header.Clone()
-	body := rec.body.Bytes()
-	if hdr.Get("Content-Type") == "" && bodyAllowedForStatus(status) {
-		hdr.Set("Content-Type", detectContentType(u.Path, body))
-	}
-
-	// If the client requested a single byte range and the handler returned a
-	// full 200 OK body without disabling ranges, slice the response cleanly.
-	if status == http.StatusOK && httpReq.Method != http.MethodHead {
-		if rangeHdr := httpReq.Header.Get("Range"); rangeHdr != "" && !strings.EqualFold(hdr.Get("Accept-Ranges"), "none") {
-			if sliced, cr, ok, unsat := sliceSingleByteRange(body, rangeHdr); unsat {
-				status = http.StatusRequestedRangeNotSatisfiable
-				hdr.Set("Content-Range", fmt.Sprintf("bytes */%d", len(body)))
-				hdr.Set("Content-Length", "0")
-				body = nil
-			} else if ok {
-				status = http.StatusPartialContent
-				hdr.Set("Content-Range", cr)
-				if hdr.Get("Accept-Ranges") == "" {
-					hdr.Set("Accept-Ranges", "bytes")
+	redir := newSchemeRedirectState(httpReq.Method, u)
+	for {
+		rec := newBufferedResponseWriter(u.Path)
+		var panicErr error
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					panicErr = fmt.Errorf("etch-webview: scheme handler panic: %v", r)
 				}
-				body = sliced
+			}()
+			handler.ServeHTTP(rec, httpReq)
+		}()
+
+		if panicErr != nil {
+			hdr := make(http.Header)
+			hdr.Set("Content-Type", "text/plain; charset=utf-8")
+			body := []byte("500 internal server error\n")
+			hdr.Set("Content-Length", strconv.Itoa(len(body)))
+			return &SchemeResponse{
+				StatusCode: http.StatusInternalServerError,
+				StatusText: http.StatusText(http.StatusInternalServerError),
+				Header:     hdr,
+				Body:       body,
+			}, panicErr
+		}
+		if ctx.Err() != nil && !rec.wroteHeader && rec.body.Len() == 0 {
+			return nil, ctx.Err()
+		}
+
+		status := rec.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		nextReq, follow, redirErr := redir.resolveRedirect(currReq, u, status, rec.header)
+		if redirErr != nil {
+			return nil, redirErr
+		}
+		if follow {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			currReq = nextReq
+			httpReq, u, err = buildSchemeHTTPRequest(ctx, currReq)
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
+
+		hdr := rec.header.Clone()
+		body := rec.body.Bytes()
+		if hdr.Get("Content-Type") == "" && bodyAllowedForStatus(status) {
+			hdr.Set("Content-Type", detectContentType(u.Path, body))
+		}
+
+		// If the client requested a single byte range and the handler returned a
+		// full 200 OK body without disabling ranges, slice the response cleanly.
+		if status == http.StatusOK && httpReq.Method != http.MethodHead {
+			if rangeHdr := httpReq.Header.Get("Range"); rangeHdr != "" && !strings.EqualFold(hdr.Get("Accept-Ranges"), "none") {
+				if sliced, cr, ok, unsat := sliceSingleByteRange(body, rangeHdr); unsat {
+					status = http.StatusRequestedRangeNotSatisfiable
+					hdr.Set("Content-Range", fmt.Sprintf("bytes */%d", len(body)))
+					hdr.Set("Content-Length", "0")
+					body = nil
+				} else if ok {
+					status = http.StatusPartialContent
+					hdr.Set("Content-Range", cr)
+					if hdr.Get("Accept-Ranges") == "" {
+						hdr.Set("Accept-Ranges", "bytes")
+					}
+					body = sliced
+					hdr.Set("Content-Length", strconv.Itoa(len(body)))
+				}
+			}
+		}
+
+		if httpReq.Method == http.MethodHead {
+			if hdr.Get("Content-Length") == "" && len(body) > 0 {
 				hdr.Set("Content-Length", strconv.Itoa(len(body)))
 			}
-		}
-	}
-
-	if httpReq.Method == http.MethodHead {
-		if hdr.Get("Content-Length") == "" && len(body) > 0 {
+			body = nil
+		} else if !bodyAllowedForStatus(status) {
+			body = nil
+		} else if hdr.Get("Content-Length") == "" {
 			hdr.Set("Content-Length", strconv.Itoa(len(body)))
 		}
-		body = nil
-	} else if !bodyAllowedForStatus(status) {
-		body = nil
-	} else if hdr.Get("Content-Length") == "" {
-		hdr.Set("Content-Length", strconv.Itoa(len(body)))
-	}
 
-	return &SchemeResponse{
-		StatusCode: status,
-		StatusText: statusText(status),
-		Header:     hdr,
-		Body:       body,
-	}, nil
+		return &SchemeResponse{
+			StatusCode: status,
+			StatusText: statusText(status),
+			Header:     hdr,
+			Body:       body,
+		}, nil
+	}
 }
 
 // ServeSchemeStream executes handler for req off the OS main thread and streams
 // status, headers, and body chunks to responder without buffering large bodies
-// in memory. It sniffs up to 512 bytes when Content-Type is unset, supports
-// http.Flusher, recovers panics, and cancels cleanly via ctx.
+// in memory. It follows bounded same-scheme/relative redirects in-process,
+// sniffs up to 512 bytes when Content-Type is unset, supports http.Flusher,
+// recovers panics, and cancels cleanly via ctx.
 func ServeSchemeStream(ctx context.Context, handler http.Handler, req SchemeRequest, responder SchemeResponder) error {
 	if responder == nil {
 		return errors.New("etch-webview: nil SchemeResponder")
@@ -217,7 +365,8 @@ func ServeSchemeStream(ctx context.Context, handler http.Handler, req SchemeRequ
 		responder.Fail(err)
 		return err
 	}
-	httpReq, u, err := buildSchemeHTTPRequest(ctx, req)
+	currReq := req
+	httpReq, u, err := buildSchemeHTTPRequest(ctx, currReq)
 	if err != nil {
 		responder.Fail(err)
 		return err
@@ -235,47 +384,70 @@ func ServeSchemeStream(ctx context.Context, handler http.Handler, req SchemeRequ
 		return responder.Finish()
 	}
 
-	sw := &streamResponseWriter{
-		ctx:       ctx,
-		urlPath:   u.Path,
-		headOnly:  httpReq.Method == http.MethodHead,
-		responder: responder,
-		header:    make(http.Header),
-	}
-
-	var panicErr error
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				panicErr = fmt.Errorf("etch-webview: scheme handler panic: %v", r)
-			}
-		}()
-		handler.ServeHTTP(sw, httpReq)
-	}()
-
-	if panicErr != nil {
-		if !sw.headersSent {
-			hdr := http.Header{"Content-Type": {"text/plain; charset=utf-8"}, "Content-Length": {"26"}}
-			if err := responder.WriteHeader(http.StatusInternalServerError, hdr); err == nil {
-				if !sw.headOnly {
-					_ = responder.WriteChunk([]byte("500 internal server error\n"))
-				}
-				_ = responder.Finish()
-			}
-		} else {
-			responder.Fail(panicErr)
+	redir := newSchemeRedirectState(httpReq.Method, u)
+	for {
+		sw := &streamResponseWriter{
+			ctx:       ctx,
+			urlPath:   u.Path,
+			headOnly:  httpReq.Method == http.MethodHead,
+			responder: responder,
+			header:    make(http.Header),
+			redir:     redir,
+			currReq:   currReq,
+			currURL:   u,
 		}
-		return panicErr
+
+		var panicErr error
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					panicErr = fmt.Errorf("etch-webview: scheme handler panic: %v", r)
+				}
+			}()
+			handler.ServeHTTP(sw, httpReq)
+		}()
+
+		if panicErr != nil {
+			if !sw.headersSent {
+				hdr := http.Header{"Content-Type": {"text/plain; charset=utf-8"}, "Content-Length": {"26"}}
+				if err := responder.WriteHeader(http.StatusInternalServerError, hdr); err == nil {
+					if !sw.headOnly {
+						_ = responder.WriteChunk([]byte("500 internal server error\n"))
+					}
+					_ = responder.Finish()
+				}
+			} else {
+				responder.Fail(panicErr)
+			}
+			return panicErr
+		}
+		if sw.redirectErr != nil {
+			responder.Fail(sw.redirectErr)
+			return sw.redirectErr
+		}
+		if sw.redirectNext != nil {
+			if err := ctx.Err(); err != nil {
+				responder.Fail(err)
+				return err
+			}
+			currReq = *sw.redirectNext
+			httpReq, u, err = buildSchemeHTTPRequest(ctx, currReq)
+			if err != nil {
+				responder.Fail(err)
+				return err
+			}
+			continue
+		}
+		if sw.writeErr != nil {
+			responder.Fail(sw.writeErr)
+			return sw.writeErr
+		}
+		if err := sw.finish(); err != nil {
+			responder.Fail(err)
+			return err
+		}
+		return nil
 	}
-	if sw.writeErr != nil {
-		responder.Fail(sw.writeErr)
-		return sw.writeErr
-	}
-	if err := sw.finish(); err != nil {
-		responder.Fail(err)
-		return err
-	}
-	return nil
 }
 
 func buildSchemeHTTPRequest(ctx context.Context, req SchemeRequest) (*http.Request, *url.URL, error) {
@@ -298,6 +470,9 @@ func buildSchemeHTTPRequest(ctx context.Context, req SchemeRequest) (*http.Reque
 	httpReq, err := http.NewRequestWithContext(ctx, method, rawURL, bodyReader)
 	if err != nil {
 		return nil, nil, fmt.Errorf("etch-webview: create scheme request: %w", err)
+	}
+	if httpReq.Body == nil {
+		httpReq.Body = http.NoBody
 	}
 	if len(req.Body) > 0 {
 		httpReq.ContentLength = int64(len(req.Body))
@@ -353,16 +528,22 @@ func (w *bufferedResponseWriter) Write(p []byte) (int, error) {
 func (w *bufferedResponseWriter) Flush() {}
 
 type streamResponseWriter struct {
-	ctx         context.Context
-	urlPath     string
-	headOnly    bool
-	responder   SchemeResponder
-	header      http.Header
-	status      int
-	wroteHeader bool
-	headersSent bool
-	sniffBuf    []byte
-	writeErr    error
+	ctx          context.Context
+	urlPath      string
+	headOnly     bool
+	responder    SchemeResponder
+	header       http.Header
+	status       int
+	wroteHeader  bool
+	headersSent  bool
+	sniffBuf     []byte
+	writeErr     error
+	redir        *schemeRedirectState
+	currReq      SchemeRequest
+	currURL      *url.URL
+	redirectNext *SchemeRequest
+	redirectErr  error
+	suppressBody bool
 }
 
 func (w *streamResponseWriter) Header() http.Header { return w.header }
@@ -376,12 +557,28 @@ func (w *streamResponseWriter) WriteHeader(code int) {
 	}
 	w.status = code
 	w.wroteHeader = true
+	if w.redir != nil && isRedirectStatus(code) {
+		nextReq, follow, err := w.redir.resolveRedirect(w.currReq, w.currURL, code, w.header)
+		if err != nil {
+			w.redirectErr = err
+			w.suppressBody = true
+			return
+		}
+		if follow {
+			w.redirectNext = &nextReq
+			w.suppressBody = true
+			return
+		}
+	}
 	if !bodyAllowedForStatus(code) || w.headOnly || w.header.Get("Content-Type") != "" {
 		w.sendHeaders(nil)
 	}
 }
 
 func (w *streamResponseWriter) Write(p []byte) (int, error) {
+	if w.suppressBody {
+		return len(p), nil
+	}
 	if w.writeErr != nil {
 		return 0, w.writeErr
 	}
@@ -420,7 +617,7 @@ func (w *streamResponseWriter) Write(p []byte) (int, error) {
 }
 
 func (w *streamResponseWriter) Flush() {
-	if w.writeErr != nil {
+	if w.suppressBody || w.writeErr != nil {
 		return
 	}
 	if !w.wroteHeader {

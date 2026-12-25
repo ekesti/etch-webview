@@ -25,6 +25,7 @@ func TestSentinelErrorsDistinct(t *testing.T) {
 		protocol.ErrInvalidScheme,
 		protocol.ErrEvalFailed,
 		protocol.ErrNavigated,
+		protocol.ErrTooManyRedirects,
 	}
 	for i := range errs {
 		if errs[i] == nil {

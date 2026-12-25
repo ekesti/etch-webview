@@ -40,6 +40,10 @@ var (
 	// ErrNavigated indicates the page navigated away before an async evaluation
 	// or snapshot completed.
 	ErrNavigated = errors.New("etch-webview: page navigated before operation completed")
+
+	// ErrTooManyRedirects indicates an in-process custom-scheme handler exceeded
+	// the maximum redirect hop limit or entered a redirect loop.
+	ErrTooManyRedirects = errors.New("etch-webview: too many scheme redirects")
 )
 
 // EvalError represents a JavaScript exception or syntax error thrown during
