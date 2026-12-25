@@ -199,9 +199,17 @@ func newPlatform(win *etch.Window, opts protocol.Options, cb protocol.Callbacks)
 	}
 
 	// Automatically tear down WKWebView resources if the host Etch window closes first.
-	b.offWinClosed = win.OnClosed(func() {
+	offClosed := win.OnClosed(func() {
 		_ = b.Close()
 	})
+	b.stateMu.Lock()
+	if b.closed.Load() {
+		b.stateMu.Unlock()
+		offClosed()
+	} else {
+		b.offWinClosed = offClosed
+		b.stateMu.Unlock()
+	}
 
 	// Trigger initial load if configured.
 	if opts.HTML != "" {
@@ -457,6 +465,16 @@ func (b *darwinBackend) applyBackgroundOnMain() {
 				darwinSend(paneLayer, "setBackgroundColor:", uintptr(darwinSend(col, "CGColor")))
 			}
 		}
+		return
+	}
+
+	// Default opaque WebKit background when neither Transparent nor BackgroundColor is set.
+	darwinSend(b.web, "setValue:forKey:", uintptr(darwinNSBool(true)), uintptr(darwinNSString("drawsBackground")))
+	if darwinRespondsTo(b.web, "setUnderPageBackgroundColor:") {
+		darwinSend(b.web, "setUnderPageBackgroundColor:", 0)
+	}
+	if paneLayer != 0 {
+		darwinSend(paneLayer, "setBackgroundColor:", 0)
 	}
 }
 
@@ -731,7 +749,9 @@ func (b *darwinBackend) EvalResult(ctx context.Context, js string) (string, erro
 						}
 					})
 					if syntaxErr && !b.closed.Load() && b.web != 0 {
-						b.evalStatementFallbackOnMain(js, resCh)
+						darwinWithPool(func() {
+							b.evalStatementFallbackOnMain(js, resCh)
+						})
 						return
 					}
 					resCh <- darwinEvalReply{err: goErr}
@@ -803,6 +823,17 @@ func (b *darwinBackend) SetUserScripts(scripts []protocol.UserScript) error {
 func (b *darwinBackend) SetBackgroundColor(color string) error {
 	if b.IsClosed() {
 		return protocol.ErrClosed
+	}
+	if strings.TrimSpace(color) == "" {
+		b.stateMu.Lock()
+		b.transparent = false
+		b.hasBg = false
+		b.bg = protocol.Background{}
+		b.stateMu.Unlock()
+		return b.runMain(func() error {
+			b.applyBackgroundOnMain()
+			return nil
+		})
 	}
 	bg, err := protocol.ParseBackground(color)
 	if err != nil {
@@ -1043,8 +1074,11 @@ func (b *darwinBackend) Close() error {
 	close(b.closedCh)
 	b.cancel()
 
-	if off := b.offWinClosed; off != nil {
-		b.offWinClosed = nil
+	b.stateMu.Lock()
+	off := b.offWinClosed
+	b.offWinClosed = nil
+	b.stateMu.Unlock()
+	if off != nil {
 		off()
 	}
 
