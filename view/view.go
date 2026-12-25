@@ -184,19 +184,27 @@ func Render(c *ui.Ctx, wv *WebView, opts ...RenderOptions) ui.Node {
 			if nv := be.NativeView(); nv != nil && !nv.IsDestroyed() {
 				return ui.NativeView(c, nv)
 			}
-			if desc, ok := be.TextureDesc(); ok {
-				res := c.Resources()
-				if res != nil {
-					if !texState.handle.Valid() {
-						if h, err := res.RegisterTexture(desc); err == nil {
-							texState.handle = h
+			if tb, ok := be.(engine.TextureBackend); ok {
+				if frame, hasFrame := tb.ConsumeFrame(); hasFrame {
+					if frame.Kind == engine.TextureFrameExternal {
+						res := c.Resources()
+						if res != nil {
+							if !texState.handle.Valid() {
+								if h, err := res.RegisterTexture(frame.Desc); err == nil {
+									texState.handle = h
+								}
+							} else if h, err := res.UpdateTexture(texState.handle, frame.Desc); err == nil {
+								texState.handle = h
+							}
+						} else {
+							frame.Release()
 						}
-					} else if h, err := res.UpdateTexture(texState.handle, desc); err == nil {
-						texState.handle = h
+					} else {
+						frame.Release()
 					}
-					if texState.handle.Valid() {
-						return ui.Texture(c, texState.handle).AlignSelf(ui.AlignStretch)
-					}
+				}
+				if texState.handle.Valid() {
+					return ui.Texture(c, texState.handle).AlignSelf(ui.AlignStretch)
 				}
 			}
 		}
