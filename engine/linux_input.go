@@ -256,15 +256,25 @@ func (wv *linuxWebView) OnKeyUp(key, physical input.Key, code input.KeyCode, mod
 	})
 }
 
-// OnTextInput forwards committed text characters into WPEView as Unicode XKB
-// keyboard events so focused inputs and IME commits insert cleanly.
+// OnTextInput forwards committed text characters into the focused editable
+// element via WebKit's InsertText editing command (supporting full UTF-8/IME
+// input), falling back to Unicode XKB keyboard events if unavailable.
 func (wv *linuxWebView) OnTextInput(text string) {
 	if wv.closed.Load() || text == "" {
 		return
 	}
 	ts := wpeEventTimestamp()
 	wv.rt.postOnGLib(func() {
-		if wv.closed.Load() || wv.wpeView == 0 {
+		if wv.closed.Load() {
+			return
+		}
+		if wv.webView != 0 && wv.lib.webkitWebViewExecEditingCmdWithArg != nil {
+			cmdB := cStringBytes("InsertText")
+			argB := cStringBytes(text)
+			wv.lib.webkitWebViewExecEditingCmdWithArg(wv.webView, &cmdB[0], &argB[0])
+			return
+		}
+		if wv.wpeView == 0 {
 			return
 		}
 		for _, r := range text {

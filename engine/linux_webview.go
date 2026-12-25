@@ -138,6 +138,7 @@ type linuxWebView struct {
 
 	signals        []signalBinding
 	schemeEntryIDs []uintptr
+	winCloseOff    func()
 
 	// Lifecycle and ordered off-GLib callback delivery.
 	closed        atomic.Bool
@@ -158,6 +159,7 @@ type linuxWebView struct {
 	canGoBack    atomic.Bool
 	canGoForward atomic.Bool
 	muted        atomic.Bool
+	transparent  atomic.Bool
 	devToolsOpen atomic.Bool
 	zoomBits     atomic.Uint64
 	cursor       atomic.Uint32
@@ -280,8 +282,9 @@ func initWPECallbacks(lib *wpeLib) {
 				return 0
 			}
 			op.wv.removePendingEval(userData)
-			if op.cancellable != 0 {
-				lib.gObjectUnref(op.cancellable)
+			if c := op.cancellable; c != 0 {
+				op.cancellable = 0
+				lib.gObjectUnref(c)
 			}
 			var gerr *gError
 			val := lib.webkitWebViewCallAsyncJSFuncFinish(sourceObj, res, &gerr)
@@ -311,8 +314,9 @@ func initWPECallbacks(lib *wpeLib) {
 				return 0
 			}
 			op.wv.removePendingSnap(userData)
-			if op.cancellable != 0 {
-				lib.gObjectUnref(op.cancellable)
+			if c := op.cancellable; c != 0 {
+				op.cancellable = 0
+				lib.gObjectUnref(c)
 			}
 			var gerr *gError
 			img := lib.webkitWebViewGetSnapshotFinish(sourceObj, res, &gerr)
@@ -327,6 +331,7 @@ func initWPECallbacks(lib *wpeLib) {
 			w := int(lib.webkitImageGetWidth(img))
 			h := int(lib.webkitImageGetHeight(img))
 			stride := int(lib.webkitImageGetStride(img))
+			// webkit_image_as_bytes returns a transfer-none GBytes owned by img.
 			gb := lib.webkitImageAsBytes(img)
 			if gb == 0 {
 				lib.gObjectUnref(img)
@@ -340,7 +345,6 @@ func initWPECallbacks(lib *wpeLib) {
 				pix = make([]byte, int(sz))
 				copy(pix, unsafe.Slice(ptr, int(sz)))
 			}
-			lib.gBytesUnref(gb)
 			lib.gObjectUnref(img)
 
 			pngBytes, err := encodePixelsToPNG(w, h, stride, pix, true)
@@ -354,8 +358,9 @@ func initWPECallbacks(lib *wpeLib) {
 				return 0
 			}
 			op.wv.removePendingClear(userData)
-			if op.cancellable != 0 {
-				lib.gObjectUnref(op.cancellable)
+			if c := op.cancellable; c != 0 {
+				op.cancellable = 0
+				lib.gObjectUnref(c)
 			}
 			var gerr *gError
 			okFlag := lib.webkitWebsiteDataManagerClearFinish(sourceObj, res, &gerr)
@@ -434,6 +439,7 @@ func newLinuxWebView(win *etch.Window, opts protocol.Options, cb protocol.Callba
 		initZoom = 1.0
 	}
 	wv.zoomBits.Store(math.Float64bits(initZoom))
+	wv.transparent.Store(opts.Transparent || (initBgColor != nil && initBgColor.IsTransparent()))
 	wv.handleID = wvRegistry.Add(wv)
 
 	// Start ordered off-GLib callback dispatcher so user callbacks can safely
@@ -642,6 +648,11 @@ func newLinuxWebView(win *etch.Window, opts protocol.Options, cb protocol.Callba
 		}
 		wvRegistry.Delete(wv.handleID)
 		return nil, createErr
+	}
+	if win != nil {
+		wv.winCloseOff = win.OnClosed(func() {
+			_ = wv.Close()
+		})
 	}
 	return wv, nil
 }
@@ -916,7 +927,14 @@ func (wv *linuxWebView) onScriptMessage(jscVal uintptr) {
 			wv.lib.gFree(unsafe.Pointer(ptr))
 		}
 	}
-	origin := protocol.OriginOf(wv.URL())
+	var rawURI string
+	if wv.webView != 0 {
+		rawURI = goStringFromC(wv.lib.webkitWebViewGetURI(wv.webView))
+	}
+	if rawURI == "" {
+		rawURI = wv.URL()
+	}
+	origin := protocol.OriginOf(rawURI)
 	fn := wv.cb.OnMessage
 	wv.dispatchCallback(func() {
 		fn(protocol.MessageEvent{Origin: origin, Body: body})
@@ -1411,6 +1429,7 @@ func (wv *linuxWebView) SetBackgroundColor(color string) error {
 	if err != nil {
 		return err
 	}
+	wv.transparent.Store(c.IsTransparent())
 	r, g, b, a := c.RGBA64()
 	wv.rt.postOnGLib(func() {
 		if wv.closed.Load() || wv.webView == 0 {
@@ -1537,7 +1556,7 @@ func (wv *linuxWebView) CapturePNG(ctx context.Context) ([]byte, error) {
 	wv.pendingMu.Unlock()
 
 	snapOpts := webkitSnapshotOptNone
-	if wv.opts.Transparent {
+	if wv.transparent.Load() {
 		snapOpts |= webkitSnapshotOptTransparentBackground
 	}
 
@@ -1638,6 +1657,10 @@ func (wv *linuxWebView) Close() error {
 	wv.closeOnce.Do(func() {
 		wv.closed.Store(true)
 		wv.lifeCancel()
+		if off := wv.winCloseOff; off != nil {
+			wv.winCloseOff = nil
+			off()
+		}
 
 		// Release any unconsumed frame immediately so DMA-BUF FDs never leak.
 		wv.frameMu.Lock()
@@ -1681,24 +1704,24 @@ func (wv *linuxWebView) Close() error {
 		wv.rt.invokeOnGLib(func() {
 			wv.viewDestroyed.Store(true)
 			for _, op := range evals {
-				if op.cancellable != 0 {
-					wv.lib.gCancellableCancel(op.cancellable)
-					wv.lib.gObjectUnref(op.cancellable)
+				if c := op.cancellable; c != 0 {
 					op.cancellable = 0
+					wv.lib.gCancellableCancel(c)
+					wv.lib.gObjectUnref(c)
 				}
 			}
 			for _, op := range snaps {
-				if op.cancellable != 0 {
-					wv.lib.gCancellableCancel(op.cancellable)
-					wv.lib.gObjectUnref(op.cancellable)
+				if c := op.cancellable; c != 0 {
 					op.cancellable = 0
+					wv.lib.gCancellableCancel(c)
+					wv.lib.gObjectUnref(c)
 				}
 			}
 			for _, op := range clears {
-				if op.cancellable != 0 {
-					wv.lib.gCancellableCancel(op.cancellable)
-					wv.lib.gObjectUnref(op.cancellable)
+				if c := op.cancellable; c != 0 {
 					op.cancellable = 0
+					wv.lib.gCancellableCancel(c)
+					wv.lib.gObjectUnref(c)
 				}
 			}
 			for _, sb := range wv.signals {

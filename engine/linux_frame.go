@@ -311,7 +311,7 @@ func (wv *linuxWebView) handleRenderBuffer(view, buf uintptr) {
 
 	// If DMA-BUF format was opaque XRGB/XBGR (no alpha), force alpha to 0xFF so
 	// premultiplied compositing renders fully opaque pixels cleanly.
-	if isDMABuf && !wv.opts.Transparent {
+	if isDMABuf && !wv.transparent.Load() {
 		fourcc := wv.lib.wpeBufferDMABufGetFormat(buf)
 		if fourcc == drmFormatXRGB8888 || fourcc == drmFormatXBGR8888 {
 			forceOpaqueAlpha(pix, w, h, stride)

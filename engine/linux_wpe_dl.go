@@ -253,6 +253,7 @@ type wpeLib struct {
 	webkitWebViewSetIsMuted                    func(wv uintptr, muted int32)
 	webkitWebViewGetIsMuted                    func(wv uintptr) int32
 	webkitWebViewToggleInspector               func(wv uintptr)
+	webkitWebViewExecEditingCmdWithArg         func(wv uintptr, cmd, arg *byte)
 	webkitWebViewEvaluateJS                    func(wv uintptr, script *byte, length int64, worldName, sourceURI *byte, cancellable, cb, userData uintptr)
 	webkitWebViewEvaluateJSFinish              func(wv, res uintptr, errOut **gError) uintptr
 	webkitWebViewCallAsyncJSFunc               func(wv uintptr, body *byte, length int64, args uintptr, worldName, sourceURI *byte, cancellable, cb, userData uintptr)
@@ -635,6 +636,7 @@ func (l *wpeLib) bindSymbols() error {
 	req(&l.webkitWebViewSetIsMuted, l.handleWPE, "webkit_web_view_set_is_muted")
 	req(&l.webkitWebViewGetIsMuted, l.handleWPE, "webkit_web_view_get_is_muted")
 	registerOptional(&l.webkitWebViewToggleInspector, l.handleWPE, "webkit_web_view_toggle_inspector")
+	registerOptional(&l.webkitWebViewExecEditingCmdWithArg, l.handleWPE, "webkit_web_view_execute_editing_command_with_argument")
 	req(&l.webkitWebViewEvaluateJS, l.handleWPE, "webkit_web_view_evaluate_javascript")
 	req(&l.webkitWebViewEvaluateJSFinish, l.handleWPE, "webkit_web_view_evaluate_javascript_finish")
 	req(&l.webkitWebViewCallAsyncJSFunc, l.handleWPE, "webkit_web_view_call_async_javascript_function")
