@@ -639,6 +639,297 @@ window.__etchWebView.on("ping", function(payload) {
 		}
 	})
 
+	t.Run("TranslucentAlphaGuard_And_DPI_MultiMonitor", func(t *testing.T) {
+		// Initial Options.BackgroundColor must reject intermediate translucent alpha (0 < A < 255).
+		if _, err := New(win, protocol.Options{
+			DataDir:         wv2TestDataDir(t),
+			BackgroundColor: "#10203080",
+		}, protocol.Callbacks{}); !errors.Is(err, protocol.ErrUnsupported) {
+			t.Fatalf("New(BackgroundColor=#10203080) = %v, want ErrUnsupported", err)
+		}
+
+		loaded := make(chan string, 8)
+		be, err := New(win, protocol.Options{
+			DataDir: wv2TestDataDir(t),
+			HTML: `<!doctype html><html><head><style>
+html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;}
+</style></head><body>
+<script>
+window.__clicks = [];
+document.addEventListener("mousedown", function(e) {
+	window.__clicks.push({x: e.clientX, y: e.clientY, dpr: window.devicePixelRatio, w: window.innerWidth, h: window.innerHeight});
+});
+</script>
+</body></html>`,
+		}, protocol.Callbacks{
+			OnLoadChanged: func(ev protocol.LoadEvent) {
+				if ev.State == protocol.LoadFinished {
+					select {
+					case loaded <- ev.URL:
+					default:
+					}
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("engine.New: %v", err)
+		}
+		defer be.Close()
+		nvState.Set(be.NativeView())
+		defer nvState.Set(nil)
+
+		waitSignal(t, loaded, 15*time.Second, "DPI test page load")
+
+		// Translucent intermediate alpha values must be rejected with ErrUnsupported;
+		// transparent (#00000000 / "transparent") and opaque colors must succeed.
+		for _, bad := range []string{"#10203080", "rgba(16, 32, 48, 0.5)", "light-dark(#ffffff, #10203080)"} {
+			if err := be.SetBackgroundColor(bad); !errors.Is(err, protocol.ErrUnsupported) {
+				t.Fatalf("SetBackgroundColor(%q) = %v, want ErrUnsupported", bad, err)
+			}
+		}
+		for _, okColor := range []string{"#00000000", "transparent", "#102030", "light-dark(transparent, #102030)"} {
+			if err := be.SetBackgroundColor(okColor); err != nil {
+				t.Fatalf("SetBackgroundColor(%q) unexpected error: %v", okColor, err)
+			}
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		wb := be.(*windowsBackend)
+		del := &windowsEmbedDelegate{b: wb}
+
+		// Verify 96 DPI (1.0x) bounds + rasterization scale + mouse hit mapping.
+		etch.RunOnMain(func() {
+			del.SetBounds(0, 0, 320, 240, 96, true)
+		})
+		waitCond(t, 5*time.Second, "DPR == 1.0 at 96 DPI", func() bool {
+			v, err := be.EvalResult(ctx, `({dpr: window.devicePixelRatio, w: window.innerWidth, h: window.innerHeight})`)
+			if err != nil {
+				return false
+			}
+			var info struct {
+				DPR float64 `json:"dpr"`
+				W   int     `json:"w"`
+				H   int     `json:"h"`
+			}
+			return json.Unmarshal([]byte(v), &info) == nil && info.DPR == 1.0 && info.W == 320 && info.H == 240
+		})
+		etch.RunOnMain(func() {
+			del.OnMouse(wmMouseMove, 0, 0, 100, 60)
+			del.OnMouse(wmLButtonDown, 0x0001, 0, 100, 60)
+			del.OnMouse(wmLButtonUp, 0, 0, 100, 60)
+		})
+		waitCond(t, 5*time.Second, "96 DPI mousedown recorded", func() bool {
+			v, err := be.EvalResult(ctx, `window.__clicks.length`)
+			return err == nil && v == "1"
+		})
+		c1Raw, err := be.EvalResult(ctx, `window.__clicks[0]`)
+		if err != nil {
+			t.Fatalf("read click[0]: %v", err)
+		}
+		var c1 struct {
+			X   float64 `json:"x"`
+			Y   float64 `json:"y"`
+			DPR float64 `json:"dpr"`
+		}
+		if err := json.Unmarshal([]byte(c1Raw), &c1); err != nil {
+			t.Fatalf("unmarshal click[0] %q: %v", c1Raw, err)
+		}
+		if c1.X < 98 || c1.X > 102 || c1.Y < 58 || c1.Y > 62 {
+			t.Fatalf("96 DPI click landed at (%.1f, %.1f), want ~(100, 60)", c1.X, c1.Y)
+		}
+
+		// Simulate WM_DPICHANGED / moving to a 150% (144 DPI) monitor:
+		// physical bounds 480x360 at 144 DPI -> logical CSS viewport 320x240, DPR 1.5,
+		// and physical click (150, 90) maps cleanly to CSS (100, 60).
+		etch.RunOnMain(func() {
+			del.SetBounds(0, 0, 480, 360, 144, true)
+		})
+		var appliedScale float64
+		etch.RunOnMain(func() {
+			if wb.controller3 != 0 {
+				wv2Ctl3GetRasterizationScale(wb.controller3, &appliedScale)
+			}
+		})
+		if wb.controller3 != 0 && (appliedScale < 1.49 || appliedScale > 1.51) {
+			t.Fatalf("RasterizationScale after 144 DPI SetBounds = %v, want 1.5", appliedScale)
+		}
+		waitCond(t, 5*time.Second, "DPR == 1.5 at 144 DPI", func() bool {
+			v, err := be.EvalResult(ctx, `({dpr: window.devicePixelRatio, w: window.innerWidth, h: window.innerHeight})`)
+			if err != nil {
+				return false
+			}
+			var info struct {
+				DPR float64 `json:"dpr"`
+				W   int     `json:"w"`
+				H   int     `json:"h"`
+			}
+			return json.Unmarshal([]byte(v), &info) == nil && info.DPR == 1.5 && info.W == 320 && info.H == 240
+		})
+		etch.RunOnMain(func() {
+			del.OnMouse(wmMouseMove, 0, 0, 150, 90)
+			del.OnMouse(wmLButtonDown, 0x0001, 0, 150, 90)
+			del.OnMouse(wmLButtonUp, 0, 0, 150, 90)
+		})
+		waitCond(t, 5*time.Second, "144 DPI mousedown recorded", func() bool {
+			v, err := be.EvalResult(ctx, `window.__clicks.length`)
+			return err == nil && v == "2"
+		})
+		c2Raw, err := be.EvalResult(ctx, `window.__clicks[1]`)
+		if err != nil {
+			t.Fatalf("read click[1]: %v", err)
+		}
+		var c2 struct {
+			X   float64 `json:"x"`
+			Y   float64 `json:"y"`
+			DPR float64 `json:"dpr"`
+		}
+		if err := json.Unmarshal([]byte(c2Raw), &c2); err != nil {
+			t.Fatalf("unmarshal click[1] %q: %v", c2Raw, err)
+		}
+		if c2.X < 98 || c2.X > 102 || c2.Y < 58 || c2.Y > 62 {
+			t.Fatalf("144 DPI click (phys 150,90) landed at CSS (%.1f, %.1f), want ~(100, 60)", c2.X, c2.Y)
+		}
+		t.Logf("DPI multi-monitor verified: 96 DPI click=(%.1f,%.1f) dpr=%.1f; 144 DPI click=(%.1f,%.1f) dpr=%.1f scale=%.2f",
+			c1.X, c1.Y, c1.DPR, c2.X, c2.Y, c2.DPR, appliedScale)
+
+		// Restore 96 DPI cleanly.
+		etch.RunOnMain(func() {
+			del.SetBounds(0, 0, 320, 240, 96, true)
+		})
+	})
+
+	t.Run("ProcessFailed_Resilience_And_Recovery", func(t *testing.T) {
+		baseline := activeCOMHandlerCount()
+		loaded := make(chan string, 16)
+		procFailed := make(chan protocol.ProcessFailedEvent, 8)
+
+		be, err := New(win, protocol.Options{
+			DataDir: wv2TestDataDir(t),
+			HTML:    `<!doctype html><html><head><title>BeforeCrash</title></head><body>alive</body></html>`,
+		}, protocol.Callbacks{
+			OnLoadChanged: func(ev protocol.LoadEvent) {
+				if ev.State == protocol.LoadFinished {
+					select {
+					case loaded <- ev.URL:
+					default:
+					}
+				}
+			},
+			OnProcessFailed: func(ev protocol.ProcessFailedEvent) {
+				select {
+				case procFailed <- ev:
+				default:
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("engine.New: %v", err)
+		}
+		defer be.Close()
+		nvState.Set(be.NativeView())
+		defer nvState.Set(nil)
+
+		waitSignal(t, loaded, 15*time.Second, "initial page before crash")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if v, err := be.EvalResult(ctx, "1 + 1"); err != nil || v != "2" {
+			t.Fatalf("pre-crash EvalResult = (%q, %v), want (\"2\", nil)", v, err)
+		}
+
+		// Launch an in-flight EvalResult (never-resolving Promise) and then crash the
+		// renderer via CDP Page.crash; verify OnProcessFailed fires, the in-flight
+		// EvalResult fails promptly without hanging, and Reload/LoadHTML recovers!
+		wb := be.(*windowsBackend)
+		inflightErr := make(chan error, 1)
+		go func() {
+			_, err := be.EvalResult(ctx, `new Promise(() => {})`)
+			inflightErr <- err
+		}()
+		waitCond(t, 3*time.Second, "in-flight EvalResult registered", func() bool {
+			wb.asyncMu.Lock()
+			defer wb.asyncMu.Unlock()
+			return len(wb.asyncWaiters) > 0
+		})
+		time.Sleep(40 * time.Millisecond)
+
+		etch.RunOnMain(func() {
+			wb.callDevToolsMain("Page.crash", "{}", nil)
+		})
+
+		select {
+		case ev := <-procFailed:
+			if ev.Kind != protocol.ProcessFailureCrashed || !ev.Recoverable {
+				t.Fatalf("OnProcessFailed = %+v, want Kind=crashed Recoverable=true", ev)
+			}
+			t.Logf("Live renderer crash fired OnProcessFailed: %+v", ev)
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for OnProcessFailed after Page.crash")
+		}
+
+		select {
+		case err := <-inflightErr:
+			if err == nil {
+				t.Fatal("in-flight EvalResult succeeded across renderer crash, want error")
+			}
+			t.Logf("In-flight EvalResult failed cleanly on crash: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("in-flight EvalResult hung after renderer crash")
+		}
+
+		// Drain stale load notifications, then recover by loading fresh HTML.
+		for len(loaded) > 0 {
+			<-loaded
+		}
+		if err := be.LoadHTML(`<!doctype html><html><head><title>AfterRecovery</title></head><body>recovered</body></html>`, ""); err != nil {
+			t.Fatalf("LoadHTML recovery: %v", err)
+		}
+		waitSignal(t, loaded, 15*time.Second, "recovered page load")
+		if v, err := be.EvalResult(ctx, "21 * 2"); err != nil || v != "42" {
+			t.Fatalf("post-recovery EvalResult = (%q, %v), want (\"42\", nil)", v, err)
+		}
+
+		// Also verify browser-process-exited path fails waiters and allows clean Close().
+		browserWaitErr := make(chan error, 1)
+		go func() {
+			_, err := be.EvalResult(ctx, `new Promise(() => {})`)
+			browserWaitErr <- err
+		}()
+		waitCond(t, 3*time.Second, "second in-flight EvalResult registered", func() bool {
+			wb.asyncMu.Lock()
+			defer wb.asyncMu.Unlock()
+			return len(wb.asyncWaiters) > 0
+		})
+		etch.RunOnMain(func() {
+			wb.handleProcessFailedMain(processFailedBrowserExited)
+		})
+		select {
+		case ev := <-procFailed:
+			if ev.Kind != protocol.ProcessFailureKilled || ev.Recoverable {
+				t.Fatalf("browser-exited OnProcessFailed = %+v, want Kind=killed Recoverable=false", ev)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing browser-exited OnProcessFailed event")
+		}
+		select {
+		case err := <-browserWaitErr:
+			if err == nil || !strings.Contains(err.Error(), "browser-process-exited") {
+				t.Fatalf("browser-exited waiter err = %v, want browser-process-exited", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("browser-exited in-flight EvalResult hung")
+		}
+
+		if err := be.Close(); err != nil {
+			t.Fatalf("Close after process failure: %v", err)
+		}
+		waitCond(t, 5*time.Second, "COM handlers returned to baseline after crash+close", func() bool {
+			return activeCOMHandlerCount() <= baseline
+		})
+	})
+
 	t.Run("Ephemeral_EarlyClose_And_ZeroLeak", func(t *testing.T) {
 		// Early close cancels queued pre-ready EvalResult with ErrClosed.
 		closedCh := make(chan struct{}, 1)
@@ -715,4 +1006,53 @@ window.__etchWebView.on("ping", function(payload) {
 		})
 		t.Logf("COM handler leak check passed (baseline=%d, after=%d)", baseline, activeCOMHandlerCount())
 	})
+}
+
+func TestWindowsBackgroundAlphaGuardAndDPIHelpers(t *testing.T) {
+	t.Parallel()
+
+	for _, okStr := range []string{"transparent", "#00000000", "rgba(0,0,0,0)", "#102030", "#102030ff", "light-dark(#fff, #102030)", "light-dark(transparent, #102030)"} {
+		bg, err := protocol.ParseBackground(okStr)
+		if err != nil {
+			t.Fatalf("ParseBackground(%q): %v", okStr, err)
+		}
+		if err := validateWV2BackgroundAlpha(bg, okStr); err != nil {
+			t.Fatalf("validateWV2BackgroundAlpha(%q) unexpected err: %v", okStr, err)
+		}
+	}
+	for _, badStr := range []string{"#10203080", "#1234", "rgba(16, 32, 48, 0.5)", "light-dark(#ffffff, rgba(0, 0, 0, 0.25))"} {
+		bg, err := protocol.ParseBackground(badStr)
+		if err != nil {
+			t.Fatalf("ParseBackground(%q): %v", badStr, err)
+		}
+		if err := validateWV2BackgroundAlpha(bg, badStr); !errors.Is(err, protocol.ErrUnsupported) {
+			t.Fatalf("validateWV2BackgroundAlpha(%q) = %v, want ErrUnsupported", badStr, err)
+		}
+	}
+
+	if got := wv2ScaleForDPI(0); got != 1.0 {
+		t.Fatalf("wv2ScaleForDPI(0) = %v, want 1.0", got)
+	}
+	if got := wv2ScaleForDPI(96); got != 1.0 {
+		t.Fatalf("wv2ScaleForDPI(96) = %v, want 1.0", got)
+	}
+	if got := wv2ScaleForDPI(144); got != 1.5 {
+		t.Fatalf("wv2ScaleForDPI(144) = %v, want 1.5", got)
+	}
+	if got := wv2ScaleForDPI(192); got != 2.0 {
+		t.Fatalf("wv2ScaleForDPI(192) = %v, want 2.0", got)
+	}
+
+	evBrowser := classifyWV2ProcessFailure(processFailedBrowserExited)
+	if evBrowser.Kind != protocol.ProcessFailureKilled || evBrowser.Recoverable {
+		t.Fatalf("classify(browserExited) = %+v", evBrowser)
+	}
+	evRender := classifyWV2ProcessFailure(processFailedRenderExited)
+	if evRender.Kind != protocol.ProcessFailureCrashed || !evRender.Recoverable {
+		t.Fatalf("classify(renderExited) = %+v", evRender)
+	}
+	evUnresp := classifyWV2ProcessFailure(processFailedRenderUnresp)
+	if evUnresp.Kind != protocol.ProcessFailureUnresponsive || !evUnresp.Recoverable {
+		t.Fatalf("classify(renderUnresp) = %+v", evUnresp)
+	}
 }

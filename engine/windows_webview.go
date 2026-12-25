@@ -74,17 +74,20 @@ type windowsBackend struct {
 	visual      uintptr
 	bounds      winRect
 	dpi         int
+	appliedDPI  int
+	manualScale bool
 	visible     bool
 	hasBounds   bool
 	wantFocus   bool
 
 	// WebView2 COM interface pointers (main thread only).
-	env        uintptr // borrowed from wv2EnvCache (do not release on Close)
-	comp       uintptr // ICoreWebView2CompositionController*
-	comp3      uintptr // ICoreWebView2CompositionController3*
-	controller uintptr // ICoreWebView2Controller*
-	webview    uintptr // ICoreWebView2*
-	settings   uintptr // ICoreWebView2Settings*
+	env         uintptr // AddRef'd ICoreWebView2Environment* (released on Close)
+	comp        uintptr // ICoreWebView2CompositionController*
+	comp3       uintptr // ICoreWebView2CompositionController3*
+	controller  uintptr // ICoreWebView2Controller*
+	controller3 uintptr // ICoreWebView2Controller3*
+	webview     uintptr // ICoreWebView2*
+	settings    uintptr // ICoreWebView2Settings*
 
 	// Initialization & readiness state (main thread only except atomic flags).
 	ready         bool
@@ -109,16 +112,17 @@ type windowsBackend struct {
 	bg          protocol.Background
 
 	// Atomic and mutex-protected getters (safe from any goroutine).
-	closed       atomic.Bool
-	closedOnce   sync.Once
-	focused      atomic.Bool
-	loading      atomic.Bool
-	canGoBack    atomic.Bool
-	canGoForward atomic.Bool
-	muted        atomic.Bool
-	devToolsOpen atomic.Bool
-	zoomBits     atomic.Uint64
-	cursor       atomic.Uintptr
+	closed        atomic.Bool
+	closedOnce    sync.Once
+	browserExited atomic.Bool
+	focused       atomic.Bool
+	loading       atomic.Bool
+	canGoBack     atomic.Bool
+	canGoForward  atomic.Bool
+	muted         atomic.Bool
+	devToolsOpen  atomic.Bool
+	zoomBits      atomic.Uint64
+	cursor        atomic.Uintptr
 
 	stateMu  sync.RWMutex
 	urlStr   string
@@ -131,8 +135,9 @@ type windowsBackend struct {
 	asyncWaiters  map[uint64]chan wv2AsyncResult
 	schemeCancels map[uint64]context.CancelFunc
 
-	// Window close listener unsubscribe handle.
+	// Window lifecycle listener unsubscribe handles.
 	unsubClose func()
+	unsubMove  func()
 }
 
 func newWindowsBackend(win *etch.Window, opts protocol.Options, cb protocol.Callbacks) (*windowsBackend, error) {
@@ -160,6 +165,9 @@ func newWindowsBackend(win *etch.Window, opts protocol.Options, cb protocol.Call
 			return nil, err
 		}
 		if !opts.Transparent {
+			if err := validateWV2BackgroundAlpha(parsed, opts.BackgroundColor); err != nil {
+				return nil, err
+			}
 			hasBG = true
 			bg = parsed
 		}
@@ -221,6 +229,16 @@ func newWindowsBackend(win *etch.Window, opts protocol.Options, cb protocol.Call
 	b.unsubClose = win.OnClosed(func() {
 		_ = b.Close()
 	})
+	b.unsubMove = win.OnMove(func() {
+		if b.closed.Load() {
+			return
+		}
+		b.onMainAsync(func() {
+			if !b.closed.Load() && b.controller != 0 {
+				wv2CtlNotifyParentWindowPositionChanged(b.controller)
+			}
+		})
+	})
 
 	// Capture Windows UI main thread ID, queue any initial HTML/URL navigation
 	// strictly before subsequent callers, and start async WebView2 creation.
@@ -249,6 +267,7 @@ func newWindowsBackend(win *etch.Window, opts protocol.Options, cb protocol.Call
 				b.failInitMain(envErr)
 				return
 			}
+			comAddRef(env)
 			b.env = env
 			b.createControllerMain()
 		})
@@ -276,6 +295,10 @@ func (b *windowsBackend) whenReadyMain(run func(), fail func(error)) {
 	case b.closed.Load():
 		if fail != nil {
 			fail(protocol.ErrClosed)
+		}
+	case b.browserExited.Load():
+		if fail != nil {
+			fail(errors.New("etch-webview: browser-process-exited"))
 		}
 	case b.initErr != nil:
 		if fail != nil {
@@ -401,6 +424,7 @@ func (b *windowsBackend) setupControllerMain(comp uintptr) {
 		return
 	}
 	b.controller = controller
+	b.controller3 = comQueryInterface(controller, &iidICoreWebView2Controller3)
 	if b.visual != 0 {
 		wv2CompPutRootVisualTarget(comp, b.visual)
 	}
@@ -533,8 +557,8 @@ func (b *windowsBackend) setupControllerMain(comp uintptr) {
 		}
 	}
 
-	// Apply queued bounds/visibility, zoom, and focus.
-	b.applyBoundsLockedMain()
+	// Apply queued bounds/DPI/visibility, zoom, and focus.
+	b.applyBoundsLockedMain(true, true, true)
 	if z := math.Float64frombits(b.zoomBits.Load()); z > 0 && z != 1.0 {
 		wv2CtlPutZoomFactor(controller, z)
 	}
@@ -561,14 +585,51 @@ func (b *windowsBackend) setupControllerMain(comp uintptr) {
 	}
 }
 
-func (b *windowsBackend) applyBoundsLockedMain() {
+func (b *windowsBackend) applyBoundsLockedMain(syncBounds, syncDPI, syncVis bool) {
 	if b.controller == 0 || !b.hasBounds {
 		return
 	}
-	if b.bounds.Right > b.bounds.Left && b.bounds.Bottom > b.bounds.Top {
-		wv2CtlPutBounds(b.controller, b.bounds)
+	if syncDPI && b.controller3 != 0 && b.dpi > 0 {
+		if !b.manualScale {
+			wv2Ctl3PutBoundsMode(b.controller3, wv2BoundsModeUseRawPixels)
+			wv2Ctl3PutShouldDetectMonitorScaleChanges(b.controller3, 0)
+			b.manualScale = true
+		}
+		if b.appliedDPI != b.dpi {
+			wv2Ctl3PutRasterizationScale(b.controller3, wv2ScaleForDPI(b.dpi))
+			b.appliedDPI = b.dpi
+		}
 	}
-	wv2CtlPutIsVisible(b.controller, boolArg(b.visible))
+	if syncBounds {
+		if b.bounds.Right > b.bounds.Left && b.bounds.Bottom > b.bounds.Top {
+			wv2CtlPutBounds(b.controller, b.bounds)
+		}
+		wv2CtlNotifyParentWindowPositionChanged(b.controller)
+	}
+	if syncVis {
+		wv2CtlPutIsVisible(b.controller, boolArg(b.visible))
+	}
+}
+
+// validateWV2BackgroundAlpha enforces WebView2's ICoreWebView2Controller2
+// DefaultBackgroundColor invariant: only fully transparent (A == 0) or fully
+// opaque (A == 255) alpha channels are supported by Edge WebView2.
+func validateWV2BackgroundAlpha(bg protocol.Background, raw string) error {
+	check := func(c protocol.Color) error {
+		if c.A != 0 && c.A != 255 {
+			return fmt.Errorf("%w: WebView2 DefaultBackgroundColor requires alpha 0 (transparent) or 255 (opaque), got alpha=%d in %q", protocol.ErrUnsupported, c.A, raw)
+		}
+		return nil
+	}
+	if err := check(bg.Light); err != nil {
+		return err
+	}
+	if bg.Adaptive {
+		if err := check(bg.Dark); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (b *windowsBackend) applyBackgroundMain() {
@@ -863,12 +924,7 @@ func (b *windowsBackend) onNewWindowRequestedMain(_, args uintptr) {
 	}
 }
 
-func (b *windowsBackend) onProcessFailedMain(_, args uintptr) {
-	if b.closed.Load() || args == 0 || b.cb.OnProcessFailed == nil {
-		return
-	}
-	var kind int32
-	wv2ProcFailedGetKind(args, &kind)
+func classifyWV2ProcessFailure(kind int32) protocol.ProcessFailedEvent {
 	ev := protocol.ProcessFailedEvent{
 		Kind:        protocol.ProcessFailureUnknown,
 		Reason:      fmt.Sprintf("process-failed-%d", kind),
@@ -892,7 +948,51 @@ func (b *windowsBackend) onProcessFailedMain(_, args uintptr) {
 		ev.Kind = protocol.ProcessFailureCrashed
 		ev.Reason = "gpu-process-exited"
 	}
-	b.cb.OnProcessFailed(ev)
+	return ev
+}
+
+func (b *windowsBackend) onProcessFailedMain(_, args uintptr) {
+	if b.closed.Load() || args == 0 {
+		return
+	}
+	var kind int32
+	wv2ProcFailedGetKind(args, &kind)
+	b.handleProcessFailedMain(kind)
+}
+
+func (b *windowsBackend) handleProcessFailedMain(kind int32) {
+	if b.closed.Load() {
+		return
+	}
+	ev := classifyWV2ProcessFailure(kind)
+	failErr := fmt.Errorf("etch-webview: %s", ev.Reason)
+
+	switch kind {
+	case processFailedBrowserExited:
+		b.browserExited.Store(true)
+		b.loading.Store(false)
+		// Evict the dead browser environment from the shared cache so future
+		// WebViews spawn a fresh browser process cleanly.
+		evictWV2EnvironmentMain(b.env)
+		pending := b.pending
+		b.pending = nil
+		for _, op := range pending {
+			if op.fail != nil {
+				op.fail(failErr)
+			}
+		}
+		b.failAllAsync(failErr)
+	case processFailedRenderExited:
+		b.loading.Store(false)
+		// Fail in-flight EvalResult/CapturePNG calls immediately so callers
+		// never hang waiting on a dead renderer, while preserving the
+		// controller/webview so Reload or LoadURL/LoadHTML recovers cleanly.
+		b.failAsyncWaiters(failErr)
+	}
+
+	if cb := b.cb.OnProcessFailed; cb != nil {
+		cb(ev)
+	}
 }
 
 // Custom URI schemes & LoadHTML baseURL handling.
@@ -1132,6 +1232,20 @@ func (b *windowsBackend) cancelAsync(id uint64) {
 	b.asyncMu.Lock()
 	delete(b.asyncWaiters, id)
 	b.asyncMu.Unlock()
+}
+
+func (b *windowsBackend) failAsyncWaiters(err error) {
+	b.asyncMu.Lock()
+	waiters := b.asyncWaiters
+	b.asyncWaiters = make(map[uint64]chan wv2AsyncResult)
+	b.asyncMu.Unlock()
+
+	for _, ch := range waiters {
+		ch <- wv2AsyncResult{err: err}
+	}
+	if len(waiters) > 0 && b.mainThreadID != 0 {
+		winPostThreadMessageW(b.mainThreadID, wmNull, 0, 0)
+	}
 }
 
 func (b *windowsBackend) failAllAsync(err error) {
@@ -1474,6 +1588,9 @@ func (b *windowsBackend) SetBackgroundColor(color string) error {
 		if err != nil {
 			return err
 		}
+		if err := validateWV2BackgroundAlpha(parsed, color); err != nil {
+			return err
+		}
 		hasBG = true
 		bg = parsed
 		transparent = !parsed.Adaptive && parsed.Light.IsTransparent()
@@ -1604,8 +1721,12 @@ func (b *windowsBackend) CapturePNG(ctx context.Context) ([]byte, error) {
 				b.completeAsync(id, wv2AsyncResult{err: errors.New("etch-webview: SHCreateMemStream failed")})
 				return
 			}
-			hr := withCOMHandler(func(hr, _ uintptr) {
-				defer comRelease(stream)
+			var releaseOnce sync.Once
+			releaseStream := func() {
+				releaseOnce.Do(func() { comRelease(stream) })
+			}
+			hr := withCOMHandlerCleanup(func(hr, _ uintptr) {
+				defer releaseStream()
 				if hrFailed(hr) {
 					b.completeAsync(id, wv2AsyncResult{err: hrError("CapturePreview", hr)})
 					return
@@ -1616,11 +1737,11 @@ func (b *windowsBackend) CapturePNG(ctx context.Context) ([]byte, error) {
 				}
 				data := readAllStream(stream)
 				b.completeAsync(id, wv2AsyncResult{bytes: data})
-			}, func(h uintptr) uintptr {
+			}, releaseStream, func(h uintptr) uintptr {
 				return wv2CapturePreview(b.webview, capturePreviewFormatPNG, stream, h)
 			})
 			if hrFailed(hr) {
-				comRelease(stream)
+				releaseStream()
 				b.completeAsync(id, wv2AsyncResult{err: hrError("CapturePreview", hr)})
 			}
 		}, func(err error) {
@@ -1733,6 +1854,10 @@ func (b *windowsBackend) Close() error {
 		b.unsubClose()
 		b.unsubClose = nil
 	}
+	if b.unsubMove != nil {
+		b.unsubMove()
+		b.unsubMove = nil
+	}
 	b.failAllAsync(protocol.ErrClosed)
 
 	teardown := func() {
@@ -1757,14 +1882,18 @@ func (b *windowsBackend) Close() error {
 		}
 		comRelease(b.settings)
 		comRelease(b.webview)
+		comRelease(b.controller3)
 		comRelease(b.controller)
 		comRelease(b.comp3)
 		comRelease(b.comp)
+		comRelease(b.env)
 		b.settings = 0
 		b.webview = 0
+		b.controller3 = 0
 		b.controller = 0
 		b.comp3 = 0
 		b.comp = 0
+		b.env = 0
 		b.ready = false
 		clear(b.htmlDocs)
 		clear(b.htmlFilters)

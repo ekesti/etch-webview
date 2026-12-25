@@ -60,11 +60,22 @@ func (d *windowsEmbedDelegate) SetBounds(left, top, right, bottom int32, dpi int
 	if b == nil || b.closed.Load() {
 		return
 	}
-	b.bounds = winRect{Left: left, Top: top, Right: right, Bottom: bottom}
+	if dpi <= 0 {
+		dpi = 96
+	}
+	nextBounds := winRect{Left: left, Top: top, Right: right, Bottom: bottom}
+	first := !b.hasBounds
+	boundsChanged := first || nextBounds != b.bounds
+	dpiChanged := first || dpi != b.dpi
+	visChanged := first || visible != b.visible
+	if !boundsChanged && !dpiChanged && !visChanged {
+		return
+	}
+	b.bounds = nextBounds
 	b.dpi = dpi
 	b.visible = visible
 	b.hasBounds = true
-	b.applyBoundsLockedMain()
+	b.applyBoundsLockedMain(boundsChanged || dpiChanged, dpiChanged, visChanged)
 }
 
 func (d *windowsEmbedDelegate) OnVisualChanged(device, visual uintptr) {
@@ -96,8 +107,24 @@ func (d *windowsEmbedDelegate) OnMouse(msg uint32, keys uint16, data uint32, loc
 		wv2CompSendMouseInput(b.comp, wmMouseLeave, 0, 0, winPoint{})
 		return true
 	}
-	wv2CompSendMouseInput(b.comp, msg, uint32(keys), data, winPoint{X: localX, Y: localY})
+	pt := b.scaleMousePointMain(localX, localY)
+	wv2CompSendMouseInput(b.comp, msg, uint32(keys), data, pt)
 	return true
+}
+
+// scaleMousePointMain translates local physical pixel coordinates supplied by
+// Etch into the coordinate space expected by ICoreWebView2CompositionController.
+// With COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS, WebView2 consumes raw physical
+// pixels directly so coordinates stay 1:1 across monitor DPI changes.
+func (b *windowsBackend) scaleMousePointMain(localX, localY int32) winPoint {
+	return winPoint{X: localX, Y: localY}
+}
+
+func wv2ScaleForDPI(dpi int) float64 {
+	if dpi <= 0 {
+		return 1.0
+	}
+	return float64(dpi) / 96.0
 }
 
 func (d *windowsEmbedDelegate) Cursor() (uintptr, bool) {

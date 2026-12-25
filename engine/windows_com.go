@@ -73,6 +73,9 @@ const (
 	processFailedRenderUnresp   = 2
 	processFailedFrameRenderExt = 3
 	processFailedGPUExited      = 6
+
+	wv2BoundsModeUseRawPixels          = 0
+	wv2BoundsModeUseRasterizationScale = 1
 )
 
 // Win32 / WebView2 ABI structs with HostLayout for c0 cross-arch lowering.
@@ -224,12 +227,22 @@ type wv2COM interface {
 	wv2CtlAddLostFocus(self, eventHandler uintptr, token *int64) uintptr
 	//c0:slot 19
 	wv2CtlAddAcceleratorKeyPressed(self, eventHandler uintptr, token *int64) uintptr
+	//c0:slot 23
+	wv2CtlNotifyParentWindowPositionChanged(self uintptr) uintptr
 	//c0:slot 24
 	wv2CtlClose(self uintptr) uintptr
 	//c0:slot 25
 	wv2CtlGetCoreWebView2(self uintptr, coreWebView2 *uintptr) uintptr
 	//c0:slot 27
 	wv2Ctl2PutDefaultBackgroundColor(self uintptr, backgroundColor wv2Color) uintptr
+	//c0:slot 28
+	wv2Ctl3GetRasterizationScale(self uintptr, scale *float64) uintptr
+	//c0:slot 29
+	wv2Ctl3PutRasterizationScale(self uintptr, scale float64) uintptr
+	//c0:slot 31
+	wv2Ctl3PutShouldDetectMonitorScaleChanges(self uintptr, value int32) uintptr
+	//c0:slot 35
+	wv2Ctl3PutBoundsMode(self uintptr, boundsMode int32) uintptr
 
 	// ICoreWebView2CompositionController / CompositionController3
 	//c0:slot 4
@@ -560,6 +573,7 @@ var (
 	iidICoreWebView2CustomSchemeRegistration = parseCOMGUID("d60ac92c-37a6-4b26-a39e-95cfe59047bb")
 	iidICoreWebView2Controller               = parseCOMGUID("4d00c0d1-9434-4eb6-8078-8697a560334f")
 	iidICoreWebView2Controller2              = parseCOMGUID("c979903e-d4ca-4228-92eb-47ee3fa96eab")
+	iidICoreWebView2Controller3              = parseCOMGUID("f9614724-5d2b-41dc-aef7-73d62b51543b")
 	iidICoreWebView2CompositionController3   = parseCOMGUID("9570570e-4d76-4361-9ee1-f04d0dbdfb1e")
 	iidICoreWebView2Settings2                = parseCOMGUID("ee9a0f68-f46c-4e32-ac23-ef8cac224d2a")
 	iidICoreWebView2Settings3                = parseCOMGUID("fdb5ab74-af33-4854-84f0-0a631deb5eba")
@@ -702,6 +716,7 @@ type comHandler struct {
 	refs   int32
 	pinner runtime.Pinner
 	fn     func(a, b uintptr)
+	onFree func()
 }
 
 var (
@@ -771,18 +786,22 @@ func comHandlerRef(this uintptr, delta int32) int32 {
 		delete(comHandlers, this)
 		comHandlersMu.Unlock()
 		h.pinner.Unpin()
+		if h.onFree != nil {
+			h.onFree()
+		}
 		return 0
 	}
 	comHandlersMu.Unlock()
 	return refs
 }
 
-func newCOMHandler(fn func(a, b uintptr)) uintptr {
+func newCOMHandler(fn func(a, b uintptr), onFree func()) uintptr {
 	initCOMHandlerVtbl()
 	h := &comHandler{
-		vtbl: &comHandlerVtbl,
-		refs: 1,
-		fn:   fn,
+		vtbl:   &comHandlerVtbl,
+		refs:   1,
+		fn:     fn,
+		onFree: onFree,
 	}
 	h.pinner.Pin(h)
 	p := uintptr(unsafe.Pointer(h))
@@ -795,7 +814,13 @@ func newCOMHandler(fn func(a, b uintptr)) uintptr {
 // withCOMHandler creates a pinned COM handler with refcount 1, invokes call(h),
 // and drops our initial reference so COM retains it only if call AddRef'd it.
 func withCOMHandler(fn func(a, b uintptr), call func(h uintptr) uintptr) uintptr {
-	h := newCOMHandler(fn)
+	return withCOMHandlerCleanup(fn, nil, call)
+}
+
+// withCOMHandlerCleanup is like withCOMHandler but also invokes onFree when
+// COM releases the final reference to the handler (even if Invoke never ran).
+func withCOMHandlerCleanup(fn func(a, b uintptr), onFree func(), call func(h uintptr) uintptr) uintptr {
+	h := newCOMHandler(fn, onFree)
 	defer comRelease(h)
 	return call(h)
 }
@@ -1482,6 +1507,28 @@ func acquireWV2Environment(dataDir, args string, schemes []string, done func(env
 		}
 		finish(env, err)
 	})
+}
+
+// evictWV2EnvironmentMain removes env from the environment cache (for example
+// after a fatal browser process exit) so subsequent WebView2 instances spawn a
+// fresh environment instead of reusing a dead one.
+func evictWV2EnvironmentMain(env uintptr) {
+	if env == 0 {
+		return
+	}
+	var releaseEnv uintptr
+	wv2EnvCacheMu.Lock()
+	for k, ent := range wv2EnvCache {
+		if ent.ready && ent.env == env {
+			releaseEnv = ent.env
+			delete(wv2EnvCache, k)
+			break
+		}
+	}
+	wv2EnvCacheMu.Unlock()
+	if releaseEnv != 0 {
+		comRelease(releaseEnv)
+	}
 }
 
 // releaseWV2EnvCacheMain releases all cached ICoreWebView2Environment*

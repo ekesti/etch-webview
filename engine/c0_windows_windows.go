@@ -300,6 +300,10 @@ func wv2CtlAddAcceleratorKeyPressed(self uintptr, eventHandler uintptr, token *i
 	return _c0_ret
 }
 
+func wv2CtlNotifyParentWindowPositionChanged(self uintptr) uintptr {
+	return c0rt.ReenterCOMGP1(184, self)
+}
+
 func wv2CtlClose(self uintptr) uintptr { return c0rt.ReenterCOMGP1(192, self) }
 
 func wv2CtlGetCoreWebView2(self uintptr, coreWebView2 *uintptr) uintptr {
@@ -319,6 +323,42 @@ func wv2Ctl2PutDefaultBackgroundColor(self uintptr, backgroundColor wv2Color) ui
 	_c0_ret := _c0_hf.GR[0]
 	c0rt.Release(_c0_hf)
 	return _c0_ret
+}
+
+func wv2Ctl3GetRasterizationScale(self uintptr, scale *float64) uintptr {
+	_c0_hf := c0rt.Acquire()
+	_c0_hf.Pins[0] = unsafe.Pointer(scale)
+	_c0_hf.Frame = c0rt.Frame{Fn: 224, Flags: c0rt.FlagCOM, GP: [8]uintptr{self, uintptr(unsafe.Pointer(scale))}}
+	_c0_hf.Exec()
+	_c0_ret := _c0_hf.GR[0]
+	c0rt.Release(_c0_hf)
+	return _c0_ret
+}
+
+func wv2Ctl3PutRasterizationScale(self uintptr, scale float64) uintptr {
+	if runtime.GOARCH == "arm64" {
+		_c0_hf := c0rt.Acquire()
+		_c0_hf.Frame = c0rt.Frame{Fn: 232, Flags: c0rt.FlagCOM, GP: [8]uintptr{self}, FP: [8]uint64{math.Float64bits(scale)}}
+		_c0_hf.Exec()
+		_c0_ret := _c0_hf.GR[0]
+		c0rt.Release(_c0_hf)
+		return _c0_ret
+	} else {
+		_c0_hf := c0rt.Acquire()
+		_c0_hf.Frame = c0rt.Frame{Fn: 232, Flags: c0rt.FlagCOM, GP: [8]uintptr{self}, FP: [8]uint64{1: math.Float64bits(scale)}}
+		_c0_hf.Exec()
+		_c0_ret := _c0_hf.GR[0]
+		c0rt.Release(_c0_hf)
+		return _c0_ret
+	}
+}
+
+func wv2Ctl3PutShouldDetectMonitorScaleChanges(self uintptr, value int32) uintptr {
+	return c0rt.ReenterCOMGP2(248, self, uintptr(value))
+}
+
+func wv2Ctl3PutBoundsMode(self uintptr, boundsMode int32) uintptr {
+	return c0rt.ReenterCOMGP2(280, self, uintptr(boundsMode))
 }
 
 func wv2CompPutRootVisualTarget(self uintptr, target uintptr) uintptr {
