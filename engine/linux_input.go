@@ -64,25 +64,25 @@ func (wv *linuxWebView) OnPointerMove(x, y float64, buttons uint8, mods input.Mo
 		}
 		if !wv.pointerInside {
 			wv.pointerInside = true
-			enterEv := wv.lib.wpeEventPointerMoveNew(
+			enterEv := wpeEventPointerMoveNew(
 				wpeEventPointerEnter, wv.wpeView, wpeInputSourceMouse, ts, wMods,
 				x, y, 0, 0,
 			)
 			if enterEv != 0 {
-				wv.lib.wpeViewEvent(wv.wpeView, enterEv)
-				wv.lib.wpeEventUnref(enterEv)
+				wpeViewEvent(wv.wpeView, enterEv)
+				wpeEventUnref(enterEv)
 			}
 		}
 		dx := x - wv.lastPtrX
 		dy := y - wv.lastPtrY
 		wv.lastPtrX, wv.lastPtrY = x, y
-		ev := wv.lib.wpeEventPointerMoveNew(
+		ev := wpeEventPointerMoveNew(
 			wpeEventPointerMove, wv.wpeView, wpeInputSourceMouse, ts, wMods,
 			x, y, dx, dy,
 		)
 		if ev != 0 {
-			wv.lib.wpeViewEvent(wv.wpeView, ev)
-			wv.lib.wpeEventUnref(ev)
+			wpeViewEvent(wv.wpeView, ev)
+			wpeEventUnref(ev)
 		}
 	})
 }
@@ -103,13 +103,13 @@ func (wv *linuxWebView) OnPointerDown(x, y float64, button, clicks int, mods inp
 			return
 		}
 		wv.lastPtrX, wv.lastPtrY = x, y
-		ev := wv.lib.wpeEventPointerButtonNew(
+		ev := wpeEventPointerButtonNew(
 			wpeEventPointerDown, wv.wpeView, wpeInputSourceMouse, ts, wMods,
 			wBtn, x, y, uint32(clicks),
 		)
 		if ev != 0 {
-			wv.lib.wpeViewEvent(wv.wpeView, ev)
-			wv.lib.wpeEventUnref(ev)
+			wpeViewEvent(wv.wpeView, ev)
+			wpeEventUnref(ev)
 		}
 	})
 }
@@ -127,13 +127,13 @@ func (wv *linuxWebView) OnPointerUp(x, y float64, button int, mods input.Modifie
 			return
 		}
 		wv.lastPtrX, wv.lastPtrY = x, y
-		ev := wv.lib.wpeEventPointerButtonNew(
+		ev := wpeEventPointerButtonNew(
 			wpeEventPointerUp, wv.wpeView, wpeInputSourceMouse, ts, wMods,
 			wBtn, x, y, 0,
 		)
 		if ev != 0 {
-			wv.lib.wpeViewEvent(wv.wpeView, ev)
-			wv.lib.wpeEventUnref(ev)
+			wpeViewEvent(wv.wpeView, ev)
+			wpeEventUnref(ev)
 		}
 	})
 }
@@ -149,13 +149,13 @@ func (wv *linuxWebView) OnPointerLeave() {
 			return
 		}
 		wv.pointerInside = false
-		ev := wv.lib.wpeEventPointerMoveNew(
+		ev := wpeEventPointerMoveNew(
 			wpeEventPointerLeave, wv.wpeView, wpeInputSourceMouse, ts, 0,
 			wv.lastPtrX, wv.lastPtrY, 0, 0,
 		)
 		if ev != 0 {
-			wv.lib.wpeViewEvent(wv.wpeView, ev)
-			wv.lib.wpeEventUnref(ev)
+			wpeViewEvent(wv.wpeView, ev)
+			wpeEventUnref(ev)
 		}
 	})
 }
@@ -183,12 +183,12 @@ func (wv *linuxWebView) OnScroll(x, y, dx, dy float64, precise bool, phase input
 		if wv.closed.Load() || wv.wpeView == 0 {
 			return
 		}
-		ev := wv.lib.wpeEventScrollNew(
+		ev := wpeEventScrollNew(
 			wv.wpeView, src, ts, wMods, dx, dy, preciseInt, isStop, x, y,
 		)
 		if ev != 0 {
-			wv.lib.wpeViewEvent(wv.wpeView, ev)
-			wv.lib.wpeEventUnref(ev)
+			wpeViewEvent(wv.wpeView, ev)
+			wpeEventUnref(ev)
 		}
 	})
 	return true
@@ -214,13 +214,13 @@ func (wv *linuxWebView) OnKeyDown(key, physical input.Key, code input.KeyCode, m
 		if wv.closed.Load() || wv.wpeView == 0 {
 			return
 		}
-		ev := wv.lib.wpeEventKeyboardNew(
+		ev := wpeEventKeyboardNew(
 			wpeEventKeyboardKeyDown, wv.wpeView, wpeInputSourceKeyboard, ts, wMods,
 			keycode, keyval,
 		)
 		if ev != 0 {
-			wv.lib.wpeViewEvent(wv.wpeView, ev)
-			wv.lib.wpeEventUnref(ev)
+			wpeViewEvent(wv.wpeView, ev)
+			wpeEventUnref(ev)
 		}
 	})
 }
@@ -245,13 +245,13 @@ func (wv *linuxWebView) OnKeyUp(key, physical input.Key, code input.KeyCode, mod
 		if wv.closed.Load() || wv.wpeView == 0 {
 			return
 		}
-		ev := wv.lib.wpeEventKeyboardNew(
+		ev := wpeEventKeyboardNew(
 			wpeEventKeyboardKeyUp, wv.wpeView, wpeInputSourceKeyboard, ts, wMods,
 			keycode, keyval,
 		)
 		if ev != 0 {
-			wv.lib.wpeViewEvent(wv.wpeView, ev)
-			wv.lib.wpeEventUnref(ev)
+			wpeViewEvent(wv.wpeView, ev)
+			wpeEventUnref(ev)
 		}
 	})
 }
@@ -268,10 +268,10 @@ func (wv *linuxWebView) OnTextInput(text string) {
 		if wv.closed.Load() {
 			return
 		}
-		if wv.webView != 0 && wv.lib.webkitWebViewExecEditingCmdWithArg != nil {
+		if wv.webView != 0 && symWebKitWebViewExecEditingCmdWithArg != 0 {
 			cmdB := cStringBytes("InsertText")
 			argB := cStringBytes(text)
-			wv.lib.webkitWebViewExecEditingCmdWithArg(wv.webView, &cmdB[0], &argB[0])
+			webkitWebViewExecEditingCmdWithArg(wv.webView, &cmdB[0], &argB[0])
 			return
 		}
 		if wv.wpeView == 0 {
@@ -282,21 +282,21 @@ func (wv *linuxWebView) OnTextInput(text string) {
 			if keyval == 0 {
 				continue
 			}
-			down := wv.lib.wpeEventKeyboardNew(
+			down := wpeEventKeyboardNew(
 				wpeEventKeyboardKeyDown, wv.wpeView, wpeInputSourceKeyboard, ts, 0,
 				0, keyval,
 			)
 			if down != 0 {
-				wv.lib.wpeViewEvent(wv.wpeView, down)
-				wv.lib.wpeEventUnref(down)
+				wpeViewEvent(wv.wpeView, down)
+				wpeEventUnref(down)
 			}
-			up := wv.lib.wpeEventKeyboardNew(
+			up := wpeEventKeyboardNew(
 				wpeEventKeyboardKeyUp, wv.wpeView, wpeInputSourceKeyboard, ts, 0,
 				0, keyval,
 			)
 			if up != 0 {
-				wv.lib.wpeViewEvent(wv.wpeView, up)
-				wv.lib.wpeEventUnref(up)
+				wpeViewEvent(wv.wpeView, up)
+				wpeEventUnref(up)
 			}
 		}
 	})
@@ -312,9 +312,9 @@ func (wv *linuxWebView) OnFocus(focused bool) {
 			return
 		}
 		if focused {
-			wv.lib.wpeViewFocusIn(wv.wpeView)
+			wpeViewFocusIn(wv.wpeView)
 		} else {
-			wv.lib.wpeViewFocusOut(wv.wpeView)
+			wpeViewFocusOut(wv.wpeView)
 		}
 	})
 }

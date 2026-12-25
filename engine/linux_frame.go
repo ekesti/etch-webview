@@ -11,7 +11,6 @@ import (
 	"sync"
 	"unsafe"
 
-	"github.com/ebitengine/purego"
 	"golang.org/x/sys/unix"
 
 	"ekesti.dev/etch/gfx/gpu"
@@ -33,40 +32,65 @@ const (
 	glUnsignedByte        uint32 = 0x1401
 )
 
-// wpeViewMap maps raw WPEView* pointers to live *linuxWebView instances for
+// wpeViews maps raw WPEView* pointers to live *linuxWebView instances for
 // WPEViewHeadless class vfunc dispatch (render_buffer, set_cursor_from_name).
 var (
-	wpeViewMapMu sync.RWMutex
-	wpeViewMap   = make(map[uintptr]*linuxWebView)
+	wpeViewsMu sync.RWMutex
+	wpeViews   = make(map[uintptr]*linuxWebView)
 
 	wpeViewHooksOnce sync.Once
-	wpeRenderBufCB   uintptr
-	wpeSetCursorCB   uintptr
 	wpeViewClassRef  unsafe.Pointer
 )
+
+// Compile-time WPEViewClass::render_buffer C->Go callback trampoline.
+//
+//c0:callback conv=c target=wpeRenderBufferCBImpl targets=linux/amd64,linux/arm64
+type wpeRenderBufferCB func(view, buf, damageRects uintptr, nDamageRects uint32, errOut uintptr) int32 //nolint:unused // consumed by c0 codegen
+
+// Compile-time WPEViewClass::set_cursor_from_name C->Go callback trampoline.
+//
+//c0:callback conv=c target=wpeSetCursorCBImpl targets=linux/amd64,linux/arm64
+type wpeSetCursorCB func(view uintptr, name *byte) //nolint:unused // consumed by c0 codegen
+
+func wpeRenderBufferCBImpl(view, buf, _ uintptr, _ uint32, _ uintptr) int32 {
+	wv, ok := lookupWPEView(view)
+	if !ok {
+		wpeViewBufferRendered(view, buf)
+		wpeViewBufferReleased(view, buf)
+		return 1
+	}
+	wv.handleRenderBuffer(view, buf)
+	return 1
+}
+
+func wpeSetCursorCBImpl(view uintptr, name *byte) {
+	if wv, ok := lookupWPEView(view); ok {
+		wv.cursor.Store(uint32(mapCSSCursorName(goStringFromC(name))))
+	}
+}
 
 func registerWPEView(wpeView uintptr, wv *linuxWebView) {
 	if wpeView == 0 || wv == nil {
 		return
 	}
-	wpeViewMapMu.Lock()
-	wpeViewMap[wpeView] = wv
-	wpeViewMapMu.Unlock()
+	wpeViewsMu.Lock()
+	wpeViews[wpeView] = wv
+	wpeViewsMu.Unlock()
 }
 
 func unregisterWPEView(wpeView uintptr) {
 	if wpeView == 0 {
 		return
 	}
-	wpeViewMapMu.Lock()
-	delete(wpeViewMap, wpeView)
-	wpeViewMapMu.Unlock()
+	wpeViewsMu.Lock()
+	delete(wpeViews, wpeView)
+	wpeViewsMu.Unlock()
 }
 
 func lookupWPEView(wpeView uintptr) (*linuxWebView, bool) {
-	wpeViewMapMu.RLock()
-	wv, ok := wpeViewMap[wpeView]
-	wpeViewMapMu.RUnlock()
+	wpeViewsMu.RLock()
+	wv, ok := wpeViews[wpeView]
+	wpeViewsMu.RUnlock()
 	return wv, ok
 }
 
@@ -75,27 +99,9 @@ func lookupWPEView(wpeView uintptr) (*linuxWebView, bool) {
 // release fencing (calling wpe_view_buffer_released strictly after Vulkan GPU
 // retirement) and tracks live CSS cursor shapes.
 // Must be called on the GLib thread.
-func installWPEViewClassHooks(lib *wpeLib) {
+func installWPEViewClassHooks() {
 	wpeViewHooksOnce.Do(func() {
-		wpeRenderBufCB = purego.NewCallback(func(view, buf, _damageRects, _nDamageRects, _errOut uintptr) uintptr {
-			wv, ok := lookupWPEView(view)
-			if !ok {
-				lib.wpeViewBufferRendered(view, buf)
-				lib.wpeViewBufferReleased(view, buf)
-				return 1
-			}
-			wv.handleRenderBuffer(view, buf)
-			return 1
-		})
-
-		wpeSetCursorCB = purego.NewCallback(func(view uintptr, name *byte) uintptr {
-			if wv, ok := lookupWPEView(view); ok {
-				wv.cursor.Store(uint32(mapCSSCursorName(goStringFromC(name))))
-			}
-			return 0
-		})
-
-		cls := lib.gTypeClassRef(lib.wpeViewHeadlessGetType())
+		cls := gTypeClassRef(wpeViewHeadlessGetType())
 		if cls == nil {
 			return
 		}
@@ -103,10 +109,10 @@ func installWPEViewClassHooks(lib *wpeLib) {
 		wpeViewClassRef = cls
 
 		renderSlot := (*uintptr)(unsafe.Add(cls, wpeViewClassOffsetRenderBuffer))
-		*renderSlot = wpeRenderBufCB
+		*renderSlot = wpeRenderBufferCBAddr()
 
 		cursorSlot := (*uintptr)(unsafe.Add(cls, wpeViewClassOffsetSetCursorFromName))
-		*cursorSlot = wpeSetCursorCB
+		*cursorSlot = wpeSetCursorCBAddr()
 	})
 }
 
@@ -131,39 +137,39 @@ func (rt *glibRuntime) readEGLImagePixels(eimg uintptr, w, h int) ([]byte, bool)
 	if !st.tried {
 		st.tried = true
 		st.dpy = rt.eglDisplay
-		rt.lib.eglBindAPI(eglOpenGLESAPI)
+		eglBindAPI(eglOpenGLESAPI)
 		ctxAttrs := [3]int32{eglContextClientVersion, 2, eglNone}
-		ectx := rt.lib.eglCreateContext(st.dpy, 0, 0, &ctxAttrs[0])
+		ectx := eglCreateContext(st.dpy, 0, 0, &ctxAttrs[0])
 		if ectx == 0 {
 			var cfg uintptr
 			var ncfg int32
 			cfgAttrs := [3]int32{eglRenderableType, eglOpenGLES2Bit, eglNone}
-			if rt.lib.eglChooseConfig(st.dpy, &cfgAttrs[0], &cfg, 1, &ncfg) != 0 && ncfg > 0 {
-				ectx = rt.lib.eglCreateContext(st.dpy, cfg, 0, &ctxAttrs[0])
+			if eglChooseConfig(st.dpy, &cfgAttrs[0], &cfg, 1, &ncfg) != 0 && ncfg > 0 {
+				ectx = eglCreateContext(st.dpy, cfg, 0, &ctxAttrs[0])
 			}
 		}
-		if ectx != 0 && rt.lib.eglMakeCurrent(st.dpy, 0, 0, ectx) != 0 {
+		if ectx != 0 && eglMakeCurrent(st.dpy, 0, 0, ectx) != 0 {
 			st.ctx = ectx
-			rt.lib.glGenTextures(1, &st.tex)
-			rt.lib.glGenFramebuffers(1, &st.fbo)
+			glGenTextures(1, &st.tex)
+			glGenFramebuffers(1, &st.fbo)
 			st.ok = st.tex != 0 && st.fbo != 0
 		}
 	}
 	if !st.ok {
 		return nil, false
 	}
-	if rt.lib.eglMakeCurrent(st.dpy, 0, 0, st.ctx) == 0 {
+	if eglMakeCurrent(st.dpy, 0, 0, st.ctx) == 0 {
 		return nil, false
 	}
-	rt.lib.glBindTexture(glTexture2D, st.tex)
-	rt.lib.glEGLImageTargetTexture2DOE(glTexture2D, eimg)
-	rt.lib.glBindFramebuffer(glFramebuffer, st.fbo)
-	rt.lib.glFramebufferTexture2D(glFramebuffer, glColorAttachment0, glTexture2D, st.tex, 0)
-	if rt.lib.glCheckFramebufferStatus(glFramebuffer) != glFramebufferComplete {
+	glBindTexture(glTexture2D, st.tex)
+	glEGLImageTargetTexture2DOE(glTexture2D, eimg)
+	glBindFramebuffer(glFramebuffer, st.fbo)
+	glFramebufferTexture2D(glFramebuffer, glColorAttachment0, glTexture2D, st.tex, 0)
+	if glCheckFramebufferStatus(glFramebuffer) != glFramebufferComplete {
 		return nil, false
 	}
 	pix := make([]byte, w*h*4)
-	rt.lib.glReadPixels(0, 0, int32(w), int32(h), glRGBA, glUnsignedByte, &pix[0])
+	glReadPixels(0, 0, int32(w), int32(h), glRGBA, glUnsignedByte, &pix[0])
 	return pix, true
 }
 
@@ -182,43 +188,43 @@ func drmFourCCToTextureFormat(fourcc uint32) (gpu.TextureFormat, bool) {
 func (wv *linuxWebView) handleRenderBuffer(view, buf uintptr) {
 	if buf == 0 || wv.closed.Load() {
 		if buf != 0 {
-			wv.lib.wpeViewBufferRendered(view, buf)
-			wv.lib.wpeViewBufferReleased(view, buf)
+			wpeViewBufferRendered(view, buf)
+			wpeViewBufferReleased(view, buf)
 		}
 		return
 	}
 
-	w := int(wv.lib.wpeBufferGetWidth(buf))
-	h := int(wv.lib.wpeBufferGetHeight(buf))
+	w := int(wpeBufferGetWidth(buf))
+	h := int(wpeBufferGetHeight(buf))
 	if w <= 0 || h <= 0 {
-		wv.lib.wpeViewBufferRendered(view, buf)
-		wv.lib.wpeViewBufferReleased(view, buf)
+		wpeViewBufferRendered(view, buf)
+		wpeViewBufferReleased(view, buf)
 		return
 	}
 
 	scale := wv.currentScale()
-	isDMABuf := wv.lib.gTypeCheckInstanceIsA(buf, wv.lib.wpeBufferDMABufGetType()) != 0
-	isSHM := wv.lib.gTypeCheckInstanceIsA(buf, wv.lib.wpeBufferSHMGetType()) != 0
+	isDMABuf := gTypeCheckInstanceIsA(buf, wpeBufferDMABufGetType()) != 0
+	isSHM := gTypeCheckInstanceIsA(buf, wpeBufferSHMGetType()) != 0
 
 	// Path 1: Zero-copy DMA-BUF export when Etch Vulkan DMA-BUF import is active.
 	if isDMABuf && wv.allowDMABuf {
-		nPlanes := int(wv.lib.wpeBufferDMABufGetNPlanes(buf))
-		fourcc := wv.lib.wpeBufferDMABufGetFormat(buf)
-		fd0 := int(wv.lib.wpeBufferDMABufGetFD(buf, 0))
+		nPlanes := int(wpeBufferDMABufGetNPlanes(buf))
+		fourcc := wpeBufferDMABufGetFormat(buf)
+		fd0 := int(wpeBufferDMABufGetFD(buf, 0))
 		texFmt, fmtOK := drmFourCCToTextureFormat(fourcc)
 		if nPlanes == 1 && fd0 >= 0 && fmtOK {
 			dupFD, err := unix.FcntlInt(uintptr(fd0), unix.F_DUPFD_CLOEXEC, 0)
 			if err == nil && dupFD >= 0 {
-				wv.lib.gObjectRef(buf)
+				gObjectRef(buf)
 				var relOnce sync.Once
 				onRelease := func() {
 					relOnce.Do(func() {
 						_ = unix.Close(dupFD)
 						wv.rt.postOnGLib(func() {
 							if !wv.viewDestroyed.Load() {
-								wv.lib.wpeViewBufferReleased(view, buf)
+								wpeViewBufferReleased(view, buf)
 							}
-							wv.lib.gObjectUnref(buf)
+							gObjectUnref(buf)
 						})
 					})
 				}
@@ -230,15 +236,15 @@ func (wv *linuxWebView) handleRenderBuffer(view, buf uintptr) {
 					BackendHint:    gpu.BackendVulkan,
 					FD:             int32(dupFD),
 					PlaneCount:     1,
-					Strides:        [4]uint32{wv.lib.wpeBufferDMABufGetStride(buf, 0)},
-					Offsets:        [4]uint32{wv.lib.wpeBufferDMABufGetOffset(buf, 0)},
-					DRMModifier:    wv.lib.wpeBufferDMABufGetMod(buf),
+					Strides:        [4]uint32{wpeBufferDMABufGetStride(buf, 0)},
+					Offsets:        [4]uint32{wpeBufferDMABufGetOffset(buf, 0)},
+					DRMModifier:    wpeBufferDMABufGetMod(buf),
 					HasDRMModifier: true,
 					OnRelease:      onRelease,
 				}
 				// Acknowledge presentation so WPE paces subsequent VSync frames cleanly;
 				// wpe_view_buffer_released stays deferred until Vulkan retires the texture.
-				wv.lib.wpeViewBufferRendered(view, buf)
+				wpeViewBufferRendered(view, buf)
 				wv.publishFrame(ExternalTextureFrame(desc, scale))
 				return
 			}
@@ -253,8 +259,8 @@ func (wv *linuxWebView) handleRenderBuffer(view, buf uintptr) {
 		gotPix bool
 	)
 	if isSHM {
-		gb := wv.lib.wpeBufferSHMGetData(buf)
-		st := int(wv.lib.wpeBufferSHMGetStride(buf))
+		gb := wpeBufferSHMGetData(buf)
+		st := int(wpeBufferSHMGetStride(buf))
 		if gb != 0 && st >= w*4 {
 			if copied, ok := wv.copyGBytes(gb, st*h); ok {
 				pix = copied
@@ -268,9 +274,9 @@ func (wv *linuxWebView) handleRenderBuffer(view, buf uintptr) {
 	// Path 3a: Generic wpe_buffer_import_to_pixels (works on Intel/AMD/linear GBM & SHM).
 	if !gotPix {
 		var perr *gError
-		gb := wv.lib.wpeBufferImportToPixels(buf, &perr)
+		gb := wpeBufferImportToPixels(buf, &perr)
 		if perr != nil {
-			_ = wv.lib.consumeGError(perr)
+			_ = consumeGError(perr)
 		}
 		if gb != 0 {
 			if copied, ok := wv.copyGBytes(gb, w*h*4); ok {
@@ -279,16 +285,16 @@ func (wv *linuxWebView) handleRenderBuffer(view, buf uintptr) {
 				format = gpu.TexFormatBGRA8Premul
 				gotPix = true
 			}
-			wv.lib.gBytesUnref(gb)
+			gBytesUnref(gb)
 		}
 	}
 
 	// Path 3b: Surfaceless EGLImage -> GLES2 FBO glReadPixels (works on NVIDIA tiled GBM).
 	if !gotPix {
 		var eerr *gError
-		eimg := wv.lib.wpeBufferImportToEGLImage(buf, &eerr)
+		eimg := wpeBufferImportToEGLImage(buf, &eerr)
 		if eerr != nil {
-			_ = wv.lib.consumeGError(eerr)
+			_ = consumeGError(eerr)
 		}
 		if eimg != 0 {
 			if readPix, ok := wv.rt.readEGLImagePixels(eimg, w, h); ok {
@@ -302,8 +308,8 @@ func (wv *linuxWebView) handleRenderBuffer(view, buf uintptr) {
 
 	// Pixels are already copied to Go memory (or readback failed): immediately
 	// mark both rendered and released so WPE can recycle the buffer slot.
-	wv.lib.wpeViewBufferRendered(view, buf)
-	wv.lib.wpeViewBufferReleased(view, buf)
+	wpeViewBufferRendered(view, buf)
+	wpeViewBufferReleased(view, buf)
 
 	if !gotPix {
 		return
@@ -312,7 +318,7 @@ func (wv *linuxWebView) handleRenderBuffer(view, buf uintptr) {
 	// If DMA-BUF format was opaque XRGB/XBGR (no alpha), force alpha to 0xFF so
 	// premultiplied compositing renders fully opaque pixels cleanly.
 	if isDMABuf && !wv.transparent.Load() {
-		fourcc := wv.lib.wpeBufferDMABufGetFormat(buf)
+		fourcc := wpeBufferDMABufGetFormat(buf)
 		if fourcc == drmFormatXRGB8888 || fourcc == drmFormatXBGR8888 {
 			forceOpaqueAlpha(pix, w, h, stride)
 		}
@@ -323,7 +329,7 @@ func (wv *linuxWebView) handleRenderBuffer(view, buf uintptr) {
 
 func (wv *linuxWebView) copyGBytes(gb uintptr, minBytes int) ([]byte, bool) {
 	var sz uintptr
-	ptr := wv.lib.gBytesGetData(gb, &sz)
+	ptr := gBytesGetData(gb, &sz)
 	if ptr == nil || int(sz) < minBytes || minBytes <= 0 {
 		return nil, false
 	}

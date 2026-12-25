@@ -7,7 +7,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/ebitengine/purego"
 	"golang.org/x/sys/unix"
 )
 
@@ -22,12 +21,10 @@ type glibRuntime struct {
 	glibTID atomic.Int32
 	started atomic.Bool
 
-	// Persistent callback trampoline + Go FIFO queue (avoids allocating
-	// purego.NewCallback slots per dispatch).
-	mu       sync.Mutex
-	queue    []func()
-	pending  bool
-	invokeCB uintptr
+	// Go FIFO queue woken via a single compile-time c0 GSourceFunc callback.
+	mu      sync.Mutex
+	queue   []func()
+	pending bool
 
 	// Shared headless WPEDisplay connected once on the GLib thread.
 	display     uintptr
@@ -38,10 +35,23 @@ type glibRuntime struct {
 }
 
 var (
-	glibRTOnce sync.Once
-	glibRTInst *glibRuntime
-	glibRTErr  error
+	glibRTOnce   sync.Once
+	glibRTInst   *glibRuntime
+	glibRTErr    error
+	glibRTActive atomic.Pointer[glibRuntime]
 )
+
+// Compile-time GSourceFunc C->Go trampoline for g_main_context_invoke_full.
+//
+//c0:callback conv=c target=wpeGLibInvokeCBImpl targets=linux/amd64,linux/arm64
+type wpeGLibInvokeCB func(userData uintptr) int32 //nolint:unused // consumed by c0 codegen
+
+func wpeGLibInvokeCBImpl(_ uintptr) int32 {
+	if rt := glibRTActive.Load(); rt != nil {
+		rt.drainQueue()
+	}
+	return 0 // G_SOURCE_REMOVE
+}
 
 func getGLibRuntime() (*glibRuntime, error) {
 	glibRTOnce.Do(func() {
@@ -58,11 +68,8 @@ func getGLibRuntime() (*glibRuntime, error) {
 }
 
 func (rt *glibRuntime) start() {
+	glibRTActive.Store(rt)
 	ready := make(chan struct{})
-	rt.invokeCB = purego.NewCallback(func(_ uintptr) uintptr {
-		rt.drainQueue()
-		return 0 // G_SOURCE_REMOVE
-	})
 
 	go func() {
 		runtime.LockOSThread()
@@ -70,18 +77,18 @@ func (rt *glibRuntime) start() {
 
 		rt.glibTID.Store(int32(unix.Gettid()))
 
-		ctx := rt.lib.gMainContextDefault()
-		rt.lib.gMainContextAcquire(ctx)
-		loop := rt.lib.gMainLoopNew(ctx, 0)
+		ctx := gMainContextDefault()
+		gMainContextAcquire(ctx)
+		loop := gMainLoopNew(ctx, 0)
 
 		rt.ctx = ctx
 		rt.loop = loop
 		rt.started.Store(true)
 		close(ready)
 
-		rt.lib.gMainLoopRun(loop)
-		rt.lib.gMainLoopUnref(loop)
-		rt.lib.gMainContextRelease(ctx)
+		gMainLoopRun(loop)
+		gMainLoopUnref(loop)
+		gMainContextRelease(ctx)
 	}()
 
 	<-ready
@@ -125,7 +132,7 @@ func (rt *glibRuntime) postOnGLib(fn func()) {
 
 	if needWake {
 		// G_PRIORITY_DEFAULT = 0
-		rt.lib.gMainContextInvokeFull(rt.ctx, 0, rt.invokeCB, 0, 0)
+		gMainContextInvokeFull(rt.ctx, 0, wpeGLibInvokeCBAddr(), 0, 0)
 	}
 }
 
@@ -155,26 +162,26 @@ func (rt *glibRuntime) ensureDisplay() (uintptr, error) {
 	}
 	rt.displayOnce = true
 
-	disp := rt.lib.wpeDisplayHeadlessNew()
+	disp := wpeDisplayHeadlessNew()
 	if disp == 0 {
 		rt.displayErr = errWPEHeadless("wpe_display_headless_new returned NULL")
 		return 0, rt.displayErr
 	}
 	var gerr *gError
-	if rt.lib.wpeDisplayConnect(disp, &gerr) == 0 {
-		err := rt.lib.consumeGError(gerr)
-		rt.lib.gObjectUnref(disp)
+	if wpeDisplayConnect(disp, &gerr) == 0 {
+		err := consumeGError(gerr)
+		gObjectUnref(disp)
 		if err == nil {
 			err = errWPEHeadless("wpe_display_connect failed")
 		}
 		rt.displayErr = err
 		return 0, err
 	}
-	rt.lib.wpeDisplaySetPrimary(disp)
+	wpeDisplaySetPrimary(disp)
 	var eglErr *gError
-	edpy := rt.lib.wpeDisplayGetEGLDisplay(disp, &eglErr)
+	edpy := wpeDisplayGetEGLDisplay(disp, &eglErr)
 	if eglErr != nil {
-		_ = rt.lib.consumeGError(eglErr)
+		_ = consumeGError(eglErr)
 	}
 	rt.display = disp
 	rt.eglDisplay = edpy
@@ -188,8 +195,7 @@ func (e wpeErrString) Error() string { return "etch-webview: wpe: " + string(e) 
 func errWPEHeadless(msg string) error { return wpeErrString(msg) }
 
 // handleRegistry maps opaque uintptr tokens passed through C user_data pointers
-// back to Go values without allocating new purego callbacks or leaking Go pointers
-// across the FFI boundary.
+// back to Go values without leaking Go pointers across the FFI boundary.
 type handleRegistry[T any] struct {
 	mu   sync.RWMutex
 	next uintptr

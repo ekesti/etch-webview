@@ -1,5 +1,7 @@
 //go:build linux && !android && (amd64 || arm64)
 
+//go:generate go run ekesti.dev/c0/cmd/c0 -prefix c0_linux -targets linux/amd64,linux/arm64
+
 package engine
 
 import (
@@ -8,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"structs"
 	"sync"
 	"unsafe"
 
@@ -16,14 +19,16 @@ import (
 	"ekesti.dev/etch-webview/protocol"
 )
 
-// GValue matches GLib's 64-bit GValue struct layout (24 bytes on LP64 Linux).
+// gValue matches GLib's 64-bit GValue struct layout (24 bytes on LP64 Linux).
 type gValue struct {
+	_     structs.HostLayout
 	gType uintptr
 	data  [2]uint64
 }
 
 // gError matches GLib's 64-bit GError struct layout (16 bytes on LP64 Linux).
 type gError struct {
+	_       structs.HostLayout
 	domain  uint32
 	code    int32
 	message *byte
@@ -31,6 +36,7 @@ type gError struct {
 
 // webkitColor matches WPE WebKit's WebKitColor struct layout (4 float64s).
 type webkitColor struct {
+	_     structs.HostLayout
 	red   float64
 	green float64
 	blue  float64
@@ -116,6 +122,549 @@ const (
 	drmFormatXBGR8888 uint32 = 0x34324258 // 'XB24' -> little-endian RGBX8
 )
 
+// Resolved C symbol addresses populated once via purego.Dlsym inside wpeOnce.Do.
+var (
+	// GLib
+	symGMainContextDefault    uintptr
+	symGMainContextAcquire    uintptr
+	symGMainContextRelease    uintptr
+	symGMainContextInvokeFull uintptr
+	symGMainLoopNew           uintptr
+	symGMainLoopRun           uintptr
+	symGMainLoopUnref         uintptr
+	symGBytesGetData          uintptr
+	symGBytesUnref            uintptr
+	symGErrorFree             uintptr
+	symGErrorNewLiteral       uintptr
+	symGQuarkFromString       uintptr
+	symGMalloc                uintptr
+	symGFree                  uintptr
+
+	// GObject
+	symGObjectNewWithProperties uintptr
+	symGObjectRef               uintptr
+	symGObjectUnref             uintptr
+	symGValueInit               uintptr
+	symGValueSetObject          uintptr
+	symGValueSetEnum            uintptr
+	symGValueUnset              uintptr
+	symGSignalConnectData       uintptr
+	symGSignalHandlerDisconnect uintptr
+	symGTypeCheckInstanceIsA    uintptr
+	symGTypeClassRef            uintptr
+
+	// GIO
+	symGCancellableNew               uintptr
+	symGCancellableCancel            uintptr
+	symGMemoryInputStreamNewFromData uintptr
+	symGInputStreamReadAll           uintptr
+
+	// libsoup-3.0 (optional)
+	symSoupMessageHeadersNew     uintptr
+	symSoupMessageHeadersAppend  uintptr
+	symSoupMessageHeadersForeach uintptr
+
+	// WPEPlatform (WPE >= 2.50)
+	symWPEDisplayHeadlessNew     uintptr
+	symWPEDisplayConnect         uintptr
+	symWPEDisplaySetPrimary      uintptr
+	symWPEDisplayGetEGLDisplay   uintptr
+	symWPEViewHeadlessGetType    uintptr
+	symWPEViewGetToplevel        uintptr
+	symWPEViewResized            uintptr
+	symWPEViewSetVisible         uintptr
+	symWPEViewMap                uintptr
+	symWPEViewUnmap              uintptr
+	symWPEViewClosed             uintptr
+	symWPEViewFocusIn            uintptr
+	symWPEViewFocusOut           uintptr
+	symWPEViewBufferRendered     uintptr
+	symWPEViewBufferReleased     uintptr
+	symWPEViewEvent              uintptr
+	symWPEToplevelResize         uintptr
+	symWPEToplevelScaleChanged   uintptr
+	symWPEBufferGetWidth         uintptr
+	symWPEBufferGetHeight        uintptr
+	symWPEBufferImportToPixels   uintptr
+	symWPEBufferImportToEGLImage uintptr
+	symWPEBufferDMABufGetType    uintptr
+	symWPEBufferDMABufGetFormat  uintptr
+	symWPEBufferDMABufGetNPlanes uintptr
+	symWPEBufferDMABufGetFD      uintptr
+	symWPEBufferDMABufGetOffset  uintptr
+	symWPEBufferDMABufGetStride  uintptr
+	symWPEBufferDMABufGetMod     uintptr
+	symWPEBufferSHMGetType       uintptr
+	symWPEBufferSHMGetData       uintptr
+	symWPEBufferSHMGetStride     uintptr
+	symWPEEventUnref             uintptr
+	symWPEEventPointerMoveNew    uintptr
+	symWPEEventPointerButtonNew  uintptr
+	symWPEEventScrollNew         uintptr
+	symWPEEventKeyboardNew       uintptr
+
+	// WebKit & JSC (libWPEWebKit-2.0)
+	symWebKitGetMajorVersion                      uintptr
+	symWebKitGetMinorVersion                      uintptr
+	symWebKitGetMicroVersion                      uintptr
+	symWebKitWebViewGetType                       uintptr
+	symWebKitWebViewGetWPEView                    uintptr
+	symWebKitWebViewLoadURI                       uintptr
+	symWebKitWebViewLoadHTML                      uintptr
+	symWebKitWebViewReload                        uintptr
+	symWebKitWebViewReloadBypassCache             uintptr
+	symWebKitWebViewStopLoading                   uintptr
+	symWebKitWebViewGoBack                        uintptr
+	symWebKitWebViewGoForward                     uintptr
+	symWebKitWebViewCanGoBack                     uintptr
+	symWebKitWebViewCanGoForward                  uintptr
+	symWebKitWebViewGetURI                        uintptr
+	symWebKitWebViewGetTitle                      uintptr
+	symWebKitWebViewIsLoading                     uintptr
+	symWebKitWebViewSetBackgroundColor            uintptr
+	symWebKitWebViewSetZoomLevel                  uintptr
+	symWebKitWebViewSetIsMuted                    uintptr
+	symWebKitWebViewToggleInspector               uintptr
+	symWebKitWebViewExecEditingCmdWithArg         uintptr
+	symWebKitWebViewEvaluateJS                    uintptr
+	symWebKitWebViewCallAsyncJSFunc               uintptr
+	symWebKitWebViewCallAsyncJSFuncFinish         uintptr
+	symWebKitWebViewGetSnapshot                   uintptr
+	symWebKitWebViewGetSnapshotFinish             uintptr
+	symWebKitImageGetWidth                        uintptr
+	symWebKitImageGetHeight                       uintptr
+	symWebKitImageGetStride                       uintptr
+	symWebKitImageAsBytes                         uintptr
+	symWebKitWebContextNew                        uintptr
+	symWebKitWebContextAddPathToSandbox           uintptr
+	symWebKitWebContextGetSecurityManager         uintptr
+	symWebKitWebContextRegisterURIScheme          uintptr
+	symWebKitSecurityManagerRegisterSecure        uintptr
+	symWebKitSecurityManagerRegisterCORS          uintptr
+	symWebKitNetworkSessionGetDefault             uintptr
+	symWebKitNetworkSessionNew                    uintptr
+	symWebKitNetworkSessionNewEphemeral           uintptr
+	symWebKitNetworkSessionGetWebsiteDataManager  uintptr
+	symWebKitWebsiteDataManagerClear              uintptr
+	symWebKitWebsiteDataManagerClearFinish        uintptr
+	symWebKitUserContentManagerNew                uintptr
+	symWebKitUserContentManagerRegisterMsgHandler uintptr
+	symWebKitUserContentManagerUnregisterMsg      uintptr
+	symWebKitUserContentManagerAddScript          uintptr
+	symWebKitUserContentManagerRemoveAllScripts   uintptr
+	symWebKitUserScriptNew                        uintptr
+	symWebKitUserScriptUnref                      uintptr
+	symWebKitSettingsNew                          uintptr
+	symWebKitSettingsSetEnableDeveloperExtras     uintptr
+	symWebKitSettingsSetUserAgent                 uintptr
+	symWebKitSettingsSetMediaPlaybackRequiresGest uintptr
+	symWebKitSettingsSetJSCanOpenWindowsAuto      uintptr
+	symWebKitWebsitePoliciesGetType               uintptr
+	symWebKitAutoplayPolicyGetType                uintptr
+	symWebKitURISchemeRequestGetURI               uintptr
+	symWebKitURISchemeRequestGetHTTPMethod        uintptr
+	symWebKitURISchemeRequestGetHTTPHeaders       uintptr
+	symWebKitURISchemeRequestGetHTTPBody          uintptr
+	symWebKitURISchemeRequestFinishWithResponse   uintptr
+	symWebKitURISchemeRequestFinishError          uintptr
+	symWebKitURISchemeResponseNew                 uintptr
+	symWebKitURISchemeResponseSetStatus           uintptr
+	symWebKitURISchemeResponseSetContentType      uintptr
+	symWebKitURISchemeResponseSetHTTPHeaders      uintptr
+	symWebKitPolicyDecisionUse                    uintptr
+	symWebKitPolicyDecisionIgnore                 uintptr
+	symWebKitNavigationPolicyDecisionGetNavAction uintptr
+	symWebKitNavigationActionGetRequest           uintptr
+	symWebKitNavigationActionIsUserGesture        uintptr
+	symWebKitNavigationActionGetFrameName         uintptr
+	symWebKitURIRequestGetURI                     uintptr
+	symJSCValueToString                           uintptr
+	symJSCValueToJSON                             uintptr
+	symJSCValueIsString                           uintptr
+
+	// Optional EGL + GLES2 readback path (for DMA-BUF -> CPU fallback on drivers
+	// where gbm_bo_map fails, such as NVIDIA tiled buffers).
+	symEGLGetProcAddress           uintptr
+	symEGLBindAPI                  uintptr
+	symEGLChooseConfig             uintptr
+	symEGLCreateContext            uintptr
+	symEGLMakeCurrent              uintptr
+	symGLGenTextures               uintptr
+	symGLBindTexture               uintptr
+	symGLGenFramebuffers           uintptr
+	symGLBindFramebuffer           uintptr
+	symGLFramebufferTexture2D      uintptr
+	symGLCheckFramebufferStatus    uintptr
+	symGLReadPixels                uintptr
+	symGLEGLImageTargetTexture2DOE uintptr
+)
+
+// Guaranteed-leaf C functions that cannot synchronously invoke Go callbacks.
+//
+//c0:c noreenter targets=linux/amd64,linux/arm64
+var (
+	// GLib leaf calls
+
+	//c0:fn symGMainContextDefault
+	gMainContextDefault func() uintptr
+	//c0:fn symGMainContextAcquire
+	gMainContextAcquire func(ctx uintptr) int32
+	//c0:fn symGMainContextRelease
+	gMainContextRelease func(ctx uintptr)
+	//c0:fn symGMainLoopNew
+	gMainLoopNew func(ctx uintptr, isRunning int32) uintptr
+	//c0:fn symGBytesGetData
+	gBytesGetData func(bytes uintptr, size *uintptr) *byte
+	//c0:fn symGErrorFree
+	gErrorFree func(err *gError)
+	//c0:fn symGErrorNewLiteral
+	gErrorNewLiteral func(domain uint32, code int32, msg *byte) *gError
+	//c0:fn symGQuarkFromString
+	gQuarkFromString func(s *byte) uint32
+	//c0:fn symGMalloc
+	gMalloc func(n uintptr) *byte
+	//c0:fn symGFree
+	gFree func(ptr unsafe.Pointer)
+
+	// GObject leaf calls
+
+	//c0:fn symGObjectRef
+	gObjectRef func(obj uintptr) uintptr
+	//c0:fn symGValueInit
+	gValueInit func(v *gValue, gtype uintptr) uintptr
+	//c0:fn symGValueSetEnum
+	gValueSetEnum func(v *gValue, val int32)
+	//c0:fn symGTypeCheckInstanceIsA
+	gTypeCheckInstanceIsA func(inst, ifaceType uintptr) int32
+
+	// libsoup-3.0 leaf calls
+
+	//c0:fn symSoupMessageHeadersNew
+	soupMessageHeadersNew func(typ int32) uintptr
+	//c0:fn symSoupMessageHeadersAppend
+	soupMessageHeadersAppend func(hdrs uintptr, name, value *byte)
+
+	// WPEPlatform leaf getters and event constructors
+
+	//c0:fn symWPEViewHeadlessGetType
+	wpeViewHeadlessGetType func() uintptr
+	//c0:fn symWPEViewGetToplevel
+	wpeViewGetToplevel func(view uintptr) uintptr
+	//c0:fn symWPEBufferGetWidth
+	wpeBufferGetWidth func(buf uintptr) int32
+	//c0:fn symWPEBufferGetHeight
+	wpeBufferGetHeight func(buf uintptr) int32
+	//c0:fn symWPEBufferDMABufGetType
+	wpeBufferDMABufGetType func() uintptr
+	//c0:fn symWPEBufferDMABufGetFormat
+	wpeBufferDMABufGetFormat func(buf uintptr) uint32
+	//c0:fn symWPEBufferDMABufGetNPlanes
+	wpeBufferDMABufGetNPlanes func(buf uintptr) uint32
+	//c0:fn symWPEBufferDMABufGetFD
+	wpeBufferDMABufGetFD func(buf uintptr, plane uint32) int32
+	//c0:fn symWPEBufferDMABufGetOffset
+	wpeBufferDMABufGetOffset func(buf uintptr, plane uint32) uint32
+	//c0:fn symWPEBufferDMABufGetStride
+	wpeBufferDMABufGetStride func(buf uintptr, plane uint32) uint32
+	//c0:fn symWPEBufferDMABufGetMod
+	wpeBufferDMABufGetMod func(buf uintptr) uint64
+	//c0:fn symWPEBufferSHMGetType
+	wpeBufferSHMGetType func() uintptr
+	//c0:fn symWPEBufferSHMGetData
+	wpeBufferSHMGetData func(buf uintptr) uintptr
+	//c0:fn symWPEBufferSHMGetStride
+	wpeBufferSHMGetStride func(buf uintptr) uint32
+	//c0:fn symWPEEventPointerMoveNew
+	wpeEventPointerMoveNew func(typ uint32, view uintptr, src, ts, mods uint32, x, y, dx, dy float64) uintptr
+	//c0:fn symWPEEventPointerButtonNew
+	wpeEventPointerButtonNew func(typ uint32, view uintptr, src, ts, mods, button uint32, x, y float64, pressCount uint32) uintptr
+	//c0:fn symWPEEventScrollNew
+	wpeEventScrollNew func(view uintptr, src, ts, mods uint32, dx, dy float64, precise, isStop int32, x, y float64) uintptr
+	//c0:fn symWPEEventKeyboardNew
+	wpeEventKeyboardNew func(typ uint32, view uintptr, src, ts, mods, keycode, keyval uint32) uintptr
+
+	// WebKit & JSC leaf getters and GType queries
+
+	//c0:fn symWebKitGetMajorVersion
+	webkitGetMajorVersion func() uint32
+	//c0:fn symWebKitGetMinorVersion
+	webkitGetMinorVersion func() uint32
+	//c0:fn symWebKitGetMicroVersion
+	webkitGetMicroVersion func() uint32
+	//c0:fn symWebKitWebViewGetType
+	webkitWebViewGetType func() uintptr
+	//c0:fn symWebKitWebViewGetWPEView
+	webkitWebViewGetWPEView func(wv uintptr) uintptr
+	//c0:fn symWebKitWebViewCanGoBack
+	webkitWebViewCanGoBack func(wv uintptr) int32
+	//c0:fn symWebKitWebViewCanGoForward
+	webkitWebViewCanGoForward func(wv uintptr) int32
+	//c0:fn symWebKitWebViewGetURI
+	webkitWebViewGetURI func(wv uintptr) *byte
+	//c0:fn symWebKitWebViewGetTitle
+	webkitWebViewGetTitle func(wv uintptr) *byte
+	//c0:fn symWebKitWebViewIsLoading
+	webkitWebViewIsLoading func(wv uintptr) int32
+	//c0:fn symWebKitImageGetWidth
+	webkitImageGetWidth func(img uintptr) int32
+	//c0:fn symWebKitImageGetHeight
+	webkitImageGetHeight func(img uintptr) int32
+	//c0:fn symWebKitImageGetStride
+	webkitImageGetStride func(img uintptr) uint32
+	//c0:fn symWebKitImageAsBytes
+	webkitImageAsBytes func(img uintptr) uintptr
+	//c0:fn symWebKitWebContextGetSecurityManager
+	webkitWebContextGetSecurityManager func(ctx uintptr) uintptr
+	//c0:fn symWebKitNetworkSessionGetWebsiteDataManager
+	webkitNetworkSessionGetWebsiteDataManager func(sess uintptr) uintptr
+	//c0:fn symWebKitWebsitePoliciesGetType
+	webkitWebsitePoliciesGetType func() uintptr
+	//c0:fn symWebKitAutoplayPolicyGetType
+	webkitAutoplayPolicyGetType func() uintptr
+	//c0:fn symWebKitURISchemeRequestGetURI
+	webkitURISchemeRequestGetURI func(req uintptr) *byte
+	//c0:fn symWebKitURISchemeRequestGetHTTPMethod
+	webkitURISchemeRequestGetHTTPMethod func(req uintptr) *byte
+	//c0:fn symWebKitURISchemeRequestGetHTTPHeaders
+	webkitURISchemeRequestGetHTTPHeaders func(req uintptr) uintptr
+	//c0:fn symWebKitURISchemeRequestGetHTTPBody
+	webkitURISchemeRequestGetHTTPBody func(req uintptr) uintptr
+	//c0:fn symWebKitNavigationPolicyDecisionGetNavAction
+	webkitNavigationPolicyDecisionGetNavAction func(dec uintptr) uintptr
+	//c0:fn symWebKitNavigationActionGetRequest
+	webkitNavigationActionGetRequest func(act uintptr) uintptr
+	//c0:fn symWebKitNavigationActionIsUserGesture
+	webkitNavigationActionIsUserGesture func(act uintptr) int32
+	//c0:fn symWebKitNavigationActionGetFrameName
+	webkitNavigationActionGetFrameName func(act uintptr) *byte
+	//c0:fn symWebKitURIRequestGetURI
+	webkitURIRequestGetURI func(req uintptr) *byte
+	//c0:fn symJSCValueIsString
+	jscValueIsString func(val uintptr) int32
+
+	// EGL & GLESv2 leaf calls
+
+	//c0:fn symEGLGetProcAddress
+	eglGetProcAddress func(name *byte) uintptr
+	//c0:fn symEGLBindAPI
+	eglBindAPI func(api uint32) uint32
+	//c0:fn symEGLChooseConfig
+	eglChooseConfig func(dpy uintptr, attribList *int32, configs *uintptr, configSize int32, numConfig *int32) uint32
+	//c0:fn symEGLCreateContext
+	eglCreateContext func(dpy, config, shareCtx uintptr, attribList *int32) uintptr
+	//c0:fn symEGLMakeCurrent
+	eglMakeCurrent func(dpy, draw, read, ctx uintptr) uint32
+	//c0:fn symGLGenTextures
+	glGenTextures func(n int32, tex *uint32)
+	//c0:fn symGLBindTexture
+	glBindTexture func(target, tex uint32)
+	//c0:fn symGLGenFramebuffers
+	glGenFramebuffers func(n int32, fbo *uint32)
+	//c0:fn symGLBindFramebuffer
+	glBindFramebuffer func(target, fbo uint32)
+	//c0:fn symGLFramebufferTexture2D
+	glFramebufferTexture2D func(target, attachment, texTarget, tex uint32, level int32)
+	//c0:fn symGLCheckFramebufferStatus
+	glCheckFramebufferStatus func(target uint32) uint32
+	//c0:fn symGLReadPixels
+	glReadPixels func(x, y, w, h int32, format, typ uint32, data *byte)
+	//c0:fn symGLEGLImageTargetTexture2DOE
+	glEGLImageTargetTexture2DOE func(target uint32, image uintptr)
+)
+
+// Re-entrant C calls that may synchronously invoke Go callbacks (GLib main
+// loop / source dispatch, GObject construction/dispose/signals, soup foreach,
+// WPE view/toplevel/event dispatch, WebKit mutators and async entrypoints).
+//
+//c0:c reenter targets=linux/amd64,linux/arm64
+var (
+	// GLib reentrant calls
+
+	//c0:fn symGMainContextInvokeFull
+	gMainContextInvokeFull func(ctx uintptr, priority int32, fn, data, notify uintptr)
+	//c0:fn symGMainLoopRun
+	gMainLoopRun func(loop uintptr)
+	//c0:fn symGMainLoopUnref
+	gMainLoopUnref func(loop uintptr)
+	//c0:fn symGBytesUnref
+	gBytesUnref func(bytes uintptr)
+
+	// GObject reentrant calls
+
+	//c0:fn symGObjectNewWithProperties
+	gObjectNewWithProperties func(objectType uintptr, nProps uint32, names **byte, values *gValue) uintptr
+	//c0:fn symGObjectUnref
+	gObjectUnref func(obj uintptr)
+	//c0:fn symGValueSetObject
+	gValueSetObject func(v *gValue, obj uintptr)
+	//c0:fn symGValueUnset
+	gValueUnset func(v *gValue)
+	//c0:fn symGSignalConnectData
+	gSignalConnectData func(inst uintptr, sig *byte, handler, data, destroy uintptr, flags int32) uintptr
+	//c0:fn symGSignalHandlerDisconnect
+	gSignalHandlerDisconnect func(inst, handlerID uintptr)
+	//c0:fn symGTypeClassRef
+	gTypeClassRef func(gtype uintptr) unsafe.Pointer
+
+	// GIO reentrant calls
+
+	//c0:fn symGCancellableNew
+	gCancellableNew func() uintptr
+	//c0:fn symGCancellableCancel
+	gCancellableCancel func(c uintptr)
+	//c0:fn symGMemoryInputStreamNewFromData
+	gMemoryInputStreamNewFromData func(data *byte, length int64, destroy uintptr) uintptr
+	//c0:fn symGInputStreamReadAll
+	gInputStreamReadAll func(stream uintptr, buf *byte, count uintptr, bytesRead *uintptr, cancellable uintptr, errOut **gError) int32
+
+	// libsoup-3.0 reentrant calls
+
+	//c0:fn symSoupMessageHeadersForeach
+	soupMessageHeadersForeach func(hdrs, fn, userData uintptr)
+
+	// WPEPlatform reentrant calls
+
+	//c0:fn symWPEDisplayHeadlessNew
+	wpeDisplayHeadlessNew func() uintptr
+	//c0:fn symWPEDisplayConnect
+	wpeDisplayConnect func(disp uintptr, errOut **gError) int32
+	//c0:fn symWPEDisplaySetPrimary
+	wpeDisplaySetPrimary func(disp uintptr)
+	//c0:fn symWPEDisplayGetEGLDisplay
+	wpeDisplayGetEGLDisplay func(disp uintptr, errOut **gError) uintptr
+	//c0:fn symWPEViewResized
+	wpeViewResized func(view uintptr, w, h int32)
+	//c0:fn symWPEViewSetVisible
+	wpeViewSetVisible func(view uintptr, visible int32)
+	//c0:fn symWPEViewMap
+	wpeViewMap func(view uintptr)
+	//c0:fn symWPEViewUnmap
+	wpeViewUnmap func(view uintptr)
+	//c0:fn symWPEViewClosed
+	wpeViewClosed func(view uintptr)
+	//c0:fn symWPEViewFocusIn
+	wpeViewFocusIn func(view uintptr)
+	//c0:fn symWPEViewFocusOut
+	wpeViewFocusOut func(view uintptr)
+	//c0:fn symWPEViewBufferRendered
+	wpeViewBufferRendered func(view, buf uintptr)
+	//c0:fn symWPEViewBufferReleased
+	wpeViewBufferReleased func(view, buf uintptr)
+	//c0:fn symWPEViewEvent
+	wpeViewEvent func(view, ev uintptr)
+	//c0:fn symWPEToplevelResize
+	wpeToplevelResize func(tl uintptr, w, h int32) int32
+	//c0:fn symWPEToplevelScaleChanged
+	wpeToplevelScaleChanged func(tl uintptr, scale float64)
+	//c0:fn symWPEBufferImportToPixels
+	wpeBufferImportToPixels func(buf uintptr, errOut **gError) uintptr
+	//c0:fn symWPEBufferImportToEGLImage
+	wpeBufferImportToEGLImage func(buf uintptr, errOut **gError) uintptr
+	//c0:fn symWPEEventUnref
+	wpeEventUnref func(ev uintptr)
+
+	// WebKit & JSC reentrant calls
+
+	//c0:fn symWebKitWebViewLoadURI
+	webkitWebViewLoadURI func(wv uintptr, uri *byte)
+	//c0:fn symWebKitWebViewLoadHTML
+	webkitWebViewLoadHTML func(wv uintptr, content, baseURI *byte)
+	//c0:fn symWebKitWebViewReload
+	webkitWebViewReload func(wv uintptr)
+	//c0:fn symWebKitWebViewReloadBypassCache
+	webkitWebViewReloadBypassCache func(wv uintptr)
+	//c0:fn symWebKitWebViewStopLoading
+	webkitWebViewStopLoading func(wv uintptr)
+	//c0:fn symWebKitWebViewGoBack
+	webkitWebViewGoBack func(wv uintptr)
+	//c0:fn symWebKitWebViewGoForward
+	webkitWebViewGoForward func(wv uintptr)
+	//c0:fn symWebKitWebViewSetBackgroundColor
+	webkitWebViewSetBackgroundColor func(wv uintptr, color *webkitColor)
+	//c0:fn symWebKitWebViewSetZoomLevel
+	webkitWebViewSetZoomLevel func(wv uintptr, zoom float64)
+	//c0:fn symWebKitWebViewSetIsMuted
+	webkitWebViewSetIsMuted func(wv uintptr, muted int32)
+	//c0:fn symWebKitWebViewToggleInspector
+	webkitWebViewToggleInspector func(wv uintptr)
+	//c0:fn symWebKitWebViewExecEditingCmdWithArg
+	webkitWebViewExecEditingCmdWithArg func(wv uintptr, cmd, arg *byte)
+	//c0:fn symWebKitWebViewEvaluateJS
+	webkitWebViewEvaluateJS func(wv uintptr, script *byte, length int64, worldName, sourceURI *byte, cancellable, cb, userData uintptr)
+	//c0:fn symWebKitWebViewCallAsyncJSFunc
+	webkitWebViewCallAsyncJSFunc func(wv uintptr, body *byte, length int64, args uintptr, worldName, sourceURI *byte, cancellable, cb, userData uintptr)
+	//c0:fn symWebKitWebViewCallAsyncJSFuncFinish
+	webkitWebViewCallAsyncJSFuncFinish func(wv, res uintptr, errOut **gError) uintptr
+	//c0:fn symWebKitWebViewGetSnapshot
+	webkitWebViewGetSnapshot func(wv uintptr, region int32, opts uint32, cancellable, cb, userData uintptr)
+	//c0:fn symWebKitWebViewGetSnapshotFinish
+	webkitWebViewGetSnapshotFinish func(wv, res uintptr, errOut **gError) uintptr
+	//c0:fn symWebKitWebContextNew
+	webkitWebContextNew func() uintptr
+	//c0:fn symWebKitWebContextAddPathToSandbox
+	webkitWebContextAddPathToSandbox func(ctx uintptr, path *byte, readOnly int32)
+	//c0:fn symWebKitWebContextRegisterURIScheme
+	webkitWebContextRegisterURIScheme func(ctx uintptr, scheme *byte, cb, userData, destroy uintptr)
+	//c0:fn symWebKitSecurityManagerRegisterSecure
+	webkitSecurityManagerRegisterSecure func(mgr uintptr, scheme *byte)
+	//c0:fn symWebKitSecurityManagerRegisterCORS
+	webkitSecurityManagerRegisterCORS func(mgr uintptr, scheme *byte)
+	//c0:fn symWebKitNetworkSessionGetDefault
+	webkitNetworkSessionGetDefault func() uintptr
+	//c0:fn symWebKitNetworkSessionNew
+	webkitNetworkSessionNew func(dataDir, cacheDir *byte) uintptr
+	//c0:fn symWebKitNetworkSessionNewEphemeral
+	webkitNetworkSessionNewEphemeral func() uintptr
+	//c0:fn symWebKitWebsiteDataManagerClear
+	webkitWebsiteDataManagerClear func(dm uintptr, types uint32, timespan int64, cancellable, cb, userData uintptr)
+	//c0:fn symWebKitWebsiteDataManagerClearFinish
+	webkitWebsiteDataManagerClearFinish func(dm, res uintptr, errOut **gError) int32
+	//c0:fn symWebKitUserContentManagerNew
+	webkitUserContentManagerNew func() uintptr
+	//c0:fn symWebKitUserContentManagerRegisterMsgHandler
+	webkitUserContentManagerRegisterMsgHandler func(ucm uintptr, name, worldName *byte) int32
+	//c0:fn symWebKitUserContentManagerUnregisterMsg
+	webkitUserContentManagerUnregisterMsg func(ucm uintptr, name, worldName *byte)
+	//c0:fn symWebKitUserContentManagerAddScript
+	webkitUserContentManagerAddScript func(ucm, script uintptr)
+	//c0:fn symWebKitUserContentManagerRemoveAllScripts
+	webkitUserContentManagerRemoveAllScripts func(ucm uintptr)
+	//c0:fn symWebKitUserScriptNew
+	webkitUserScriptNew func(src *byte, injectedFrames, injectionTime int32, allowList, blockList uintptr) uintptr
+	//c0:fn symWebKitUserScriptUnref
+	webkitUserScriptUnref func(script uintptr)
+	//c0:fn symWebKitSettingsNew
+	webkitSettingsNew func() uintptr
+	//c0:fn symWebKitSettingsSetEnableDeveloperExtras
+	webkitSettingsSetEnableDeveloperExtras func(s uintptr, enabled int32)
+	//c0:fn symWebKitSettingsSetUserAgent
+	webkitSettingsSetUserAgent func(s uintptr, ua *byte)
+	//c0:fn symWebKitSettingsSetMediaPlaybackRequiresGest
+	webkitSettingsSetMediaPlaybackRequiresGest func(s uintptr, required int32)
+	//c0:fn symWebKitSettingsSetJSCanOpenWindowsAuto
+	webkitSettingsSetJSCanOpenWindowsAuto func(s uintptr, enabled int32)
+	//c0:fn symWebKitURISchemeRequestFinishWithResponse
+	webkitURISchemeRequestFinishWithResponse func(req, resp uintptr)
+	//c0:fn symWebKitURISchemeRequestFinishError
+	webkitURISchemeRequestFinishError func(req uintptr, err *gError)
+	//c0:fn symWebKitURISchemeResponseNew
+	webkitURISchemeResponseNew func(stream uintptr, length int64) uintptr
+	//c0:fn symWebKitURISchemeResponseSetStatus
+	webkitURISchemeResponseSetStatus func(resp uintptr, code uint32, reason *byte)
+	//c0:fn symWebKitURISchemeResponseSetContentType
+	webkitURISchemeResponseSetContentType func(resp uintptr, ct *byte)
+	//c0:fn symWebKitURISchemeResponseSetHTTPHeaders
+	webkitURISchemeResponseSetHTTPHeaders func(resp, hdrs uintptr)
+	//c0:fn symWebKitPolicyDecisionUse
+	webkitPolicyDecisionUse func(dec uintptr)
+	//c0:fn symWebKitPolicyDecisionIgnore
+	webkitPolicyDecisionIgnore func(dec uintptr)
+	//c0:fn symJSCValueToString
+	jscValueToString func(val uintptr) *byte
+	//c0:fn symJSCValueToJSON
+	jscValueToJSON func(val uintptr, indent uint32) *byte
+)
+
 type wpeLib struct {
 	handleWPE    uintptr
 	handleGLib   uintptr
@@ -136,201 +685,6 @@ type wpeLib struct {
 	hasPlatform  bool
 	hasFDO       bool
 	hasEGLRead   bool
-
-	// Raw C symbol addresses passed as GDestroyNotify.
-	symGFree uintptr
-
-	// GLib
-	gMainContextDefault    func() uintptr
-	gMainContextAcquire    func(uintptr) int32
-	gMainContextRelease    func(uintptr)
-	gMainContextInvokeFull func(ctx uintptr, priority int32, fn, data, notify uintptr)
-	gMainLoopNew           func(ctx uintptr, isRunning int32) uintptr
-	gMainLoopRun           func(loop uintptr)
-	gMainLoopQuit          func(loop uintptr)
-	gMainLoopUnref         func(loop uintptr)
-	gBytesGetData          func(bytes uintptr, size *uintptr) *byte
-	gBytesUnref            func(bytes uintptr)
-	gErrorFree             func(err *gError)
-	gErrorNewLiteral       func(domain uint32, code int32, msg *byte) *gError
-	gQuarkFromString       func(s *byte) uint32
-	gMalloc                func(n uintptr) *byte
-	gFree                  func(ptr unsafe.Pointer)
-	gSourceRemove          func(tag uint32) int32
-
-	// GObject
-	gObjectNewWithProperties func(objectType uintptr, nProps uint32, names **byte, values *gValue) uintptr
-	gObjectRef               func(obj uintptr) uintptr
-	gObjectRefSink           func(obj uintptr) uintptr
-	gObjectUnref             func(obj uintptr)
-	gValueInit               func(v *gValue, gtype uintptr) uintptr
-	gValueSetObject          func(v *gValue, obj uintptr)
-	gValueSetEnum            func(v *gValue, val int32)
-	gValueSetInt             func(v *gValue, val int32)
-	gValueSetBoolean         func(v *gValue, val int32)
-	gValueUnset              func(v *gValue)
-	gSignalConnectData       func(inst uintptr, sig *byte, handler, data, destroy uintptr, flags int32) uintptr
-	gSignalHandlerDisconnect func(inst, handlerID uintptr)
-	gTypeCheckInstanceIsA    func(inst, ifaceType uintptr) int32
-	gTypeClassRef            func(gtype uintptr) unsafe.Pointer
-	gTypeClassUnref          func(cls unsafe.Pointer)
-
-	// GIO
-	gCancellableNew               func() uintptr
-	gCancellableCancel            func(c uintptr)
-	gMemoryInputStreamNewFromData func(data *byte, length int64, destroy uintptr) uintptr
-	gInputStreamReadAll           func(stream uintptr, buf *byte, count uintptr, bytesRead *uintptr, cancellable uintptr, errOut **gError) int32
-
-	// libsoup-3.0
-	soupMessageHeadersNew     func(typ int32) uintptr
-	soupMessageHeadersUnref   func(hdrs uintptr)
-	soupMessageHeadersAppend  func(hdrs uintptr, name, value *byte)
-	soupMessageHeadersForeach func(hdrs, fn, userData uintptr)
-
-	// WPEPlatform (WPE >= 2.50)
-	wpeDisplayHeadlessNew     func() uintptr
-	wpeDisplayConnect         func(disp uintptr, errOut **gError) int32
-	wpeDisplaySetPrimary      func(disp uintptr)
-	wpeDisplayGetEGLDisplay   func(disp uintptr, errOut **gError) uintptr
-	wpeDisplayGetDRMDevice    func(disp uintptr) uintptr
-	wpeViewHeadlessGetType    func() uintptr
-	wpeViewGetToplevel        func(view uintptr) uintptr
-	wpeViewGetWidth           func(view uintptr) int32
-	wpeViewGetHeight          func(view uintptr) int32
-	wpeViewResized            func(view uintptr, w, h int32)
-	wpeViewSetVisible         func(view uintptr, visible int32)
-	wpeViewMap                func(view uintptr)
-	wpeViewUnmap              func(view uintptr)
-	wpeViewClosed             func(view uintptr)
-	wpeViewFocusIn            func(view uintptr)
-	wpeViewFocusOut           func(view uintptr)
-	wpeViewBufferRendered     func(view, buf uintptr)
-	wpeViewBufferReleased     func(view, buf uintptr)
-	wpeViewEvent              func(view, ev uintptr)
-	wpeToplevelResize         func(tl uintptr, w, h int32) int32
-	wpeToplevelScaleChanged   func(tl uintptr, scale float64)
-	wpeBufferGetWidth         func(buf uintptr) int32
-	wpeBufferGetHeight        func(buf uintptr) int32
-	wpeBufferImportToPixels   func(buf uintptr, errOut **gError) uintptr
-	wpeBufferImportToEGLImage func(buf uintptr, errOut **gError) uintptr
-	wpeBufferDMABufGetType    func() uintptr
-	wpeBufferDMABufGetFormat  func(buf uintptr) uint32
-	wpeBufferDMABufGetNPlanes func(buf uintptr) uint32
-	wpeBufferDMABufGetFD      func(buf uintptr, plane uint32) int32
-	wpeBufferDMABufGetOffset  func(buf uintptr, plane uint32) uint32
-	wpeBufferDMABufGetStride  func(buf uintptr, plane uint32) uint32
-	wpeBufferDMABufGetMod     func(buf uintptr) uint64
-	wpeBufferSHMGetType       func() uintptr
-	wpeBufferSHMGetData       func(buf uintptr) uintptr
-	wpeBufferSHMGetStride     func(buf uintptr) uint32
-	wpeEventUnref             func(ev uintptr)
-	wpeEventPointerMoveNew    func(typ uint32, view uintptr, src, ts, mods uint32, x, y, dx, dy float64) uintptr
-	wpeEventPointerButtonNew  func(typ uint32, view uintptr, src, ts, mods, button uint32, x, y float64, pressCount uint32) uintptr
-	wpeEventScrollNew         func(view uintptr, src, ts, mods uint32, dx, dy float64, precise, isStop int32, x, y float64) uintptr
-	wpeEventKeyboardNew       func(typ uint32, view uintptr, src, ts, mods, keycode, keyval uint32) uintptr
-
-	// WebKit (libWPEWebKit-2.0)
-	webkitGetMajorVersion                      func() uint32
-	webkitGetMinorVersion                      func() uint32
-	webkitGetMicroVersion                      func() uint32
-	webkitWebViewGetType                       func() uintptr
-	webkitWebViewGetWPEView                    func(wv uintptr) uintptr
-	webkitWebViewLoadURI                       func(wv uintptr, uri *byte)
-	webkitWebViewLoadHTML                      func(wv uintptr, content, baseURI *byte)
-	webkitWebViewReload                        func(wv uintptr)
-	webkitWebViewReloadBypassCache             func(wv uintptr)
-	webkitWebViewStopLoading                   func(wv uintptr)
-	webkitWebViewGoBack                        func(wv uintptr)
-	webkitWebViewGoForward                     func(wv uintptr)
-	webkitWebViewCanGoBack                     func(wv uintptr) int32
-	webkitWebViewCanGoForward                  func(wv uintptr) int32
-	webkitWebViewGetURI                        func(wv uintptr) *byte
-	webkitWebViewGetTitle                      func(wv uintptr) *byte
-	webkitWebViewIsLoading                     func(wv uintptr) int32
-	webkitWebViewSetBackgroundColor            func(wv uintptr, color *webkitColor)
-	webkitWebViewSetZoomLevel                  func(wv uintptr, zoom float64)
-	webkitWebViewGetZoomLevel                  func(wv uintptr) float64
-	webkitWebViewSetIsMuted                    func(wv uintptr, muted int32)
-	webkitWebViewGetIsMuted                    func(wv uintptr) int32
-	webkitWebViewToggleInspector               func(wv uintptr)
-	webkitWebViewExecEditingCmdWithArg         func(wv uintptr, cmd, arg *byte)
-	webkitWebViewEvaluateJS                    func(wv uintptr, script *byte, length int64, worldName, sourceURI *byte, cancellable, cb, userData uintptr)
-	webkitWebViewEvaluateJSFinish              func(wv, res uintptr, errOut **gError) uintptr
-	webkitWebViewCallAsyncJSFunc               func(wv uintptr, body *byte, length int64, args uintptr, worldName, sourceURI *byte, cancellable, cb, userData uintptr)
-	webkitWebViewCallAsyncJSFuncFinish         func(wv, res uintptr, errOut **gError) uintptr
-	webkitWebViewGetSnapshot                   func(wv uintptr, region int32, opts uint32, cancellable, cb, userData uintptr)
-	webkitWebViewGetSnapshotFinish             func(wv, res uintptr, errOut **gError) uintptr
-	webkitImageGetWidth                        func(img uintptr) int32
-	webkitImageGetHeight                       func(img uintptr) int32
-	webkitImageGetStride                       func(img uintptr) uint32
-	webkitImageAsBytes                         func(img uintptr) uintptr
-	webkitWebContextNew                        func() uintptr
-	webkitWebContextAddPathToSandbox           func(ctx uintptr, path *byte, readOnly int32)
-	webkitWebContextGetSecurityManager         func(ctx uintptr) uintptr
-	webkitWebContextRegisterURIScheme          func(ctx uintptr, scheme *byte, cb, userData, destroy uintptr)
-	webkitSecurityManagerRegisterSecure        func(mgr uintptr, scheme *byte)
-	webkitSecurityManagerRegisterCORS          func(mgr uintptr, scheme *byte)
-	webkitNetworkSessionGetDefault             func() uintptr
-	webkitNetworkSessionNew                    func(dataDir, cacheDir *byte) uintptr
-	webkitNetworkSessionNewEphemeral           func() uintptr
-	webkitNetworkSessionGetWebsiteDataManager  func(sess uintptr) uintptr
-	webkitWebsiteDataManagerClear              func(dm uintptr, types uint32, timespan int64, cancellable, cb, userData uintptr)
-	webkitWebsiteDataManagerClearFinish        func(dm, res uintptr, errOut **gError) int32
-	webkitUserContentManagerNew                func() uintptr
-	webkitUserContentManagerRegisterMsgHandler func(ucm uintptr, name, worldName *byte) int32
-	webkitUserContentManagerUnregisterMsg      func(ucm uintptr, name, worldName *byte)
-	webkitUserContentManagerAddScript          func(ucm, script uintptr)
-	webkitUserContentManagerRemoveAllScripts   func(ucm uintptr)
-	webkitUserScriptNew                        func(src *byte, injectedFrames, injectionTime int32, allowList, blockList uintptr) uintptr
-	webkitUserScriptUnref                      func(script uintptr)
-	webkitSettingsNew                          func() uintptr
-	webkitSettingsSetEnableDeveloperExtras     func(s uintptr, enabled int32)
-	webkitSettingsSetUserAgent                 func(s uintptr, ua *byte)
-	webkitSettingsSetMediaPlaybackRequiresGest func(s uintptr, required int32)
-	webkitSettingsSetJSCanOpenWindowsAuto      func(s uintptr, enabled int32)
-	webkitWebsitePoliciesGetType               func() uintptr
-	webkitAutoplayPolicyGetType                func() uintptr
-	webkitURISchemeRequestGetURI               func(req uintptr) *byte
-	webkitURISchemeRequestGetHTTPMethod        func(req uintptr) *byte
-	webkitURISchemeRequestGetHTTPHeaders       func(req uintptr) uintptr
-	webkitURISchemeRequestGetHTTPBody          func(req uintptr) uintptr
-	webkitURISchemeRequestFinishWithResponse   func(req, resp uintptr)
-	webkitURISchemeRequestFinishError          func(req uintptr, err *gError)
-	webkitURISchemeResponseNew                 func(stream uintptr, length int64) uintptr
-	webkitURISchemeResponseSetStatus           func(resp uintptr, code uint32, reason *byte)
-	webkitURISchemeResponseSetContentType      func(resp uintptr, ct *byte)
-	webkitURISchemeResponseSetHTTPHeaders      func(resp, hdrs uintptr)
-	webkitPolicyDecisionUse                    func(dec uintptr)
-	webkitPolicyDecisionIgnore                 func(dec uintptr)
-	webkitNavigationPolicyDecisionGetNavAction func(dec uintptr) uintptr
-	webkitNavigationActionGetRequest           func(act uintptr) uintptr
-	webkitNavigationActionIsUserGesture        func(act uintptr) int32
-	webkitNavigationActionGetFrameName         func(act uintptr) *byte
-	webkitURIRequestGetURI                     func(req uintptr) *byte
-	jscValueToString                           func(val uintptr) *byte
-	jscValueToJSON                             func(val uintptr, indent uint32) *byte
-	jscValueIsString                           func(val uintptr) int32
-	jscValueIsNull                             func(val uintptr) int32
-	jscValueIsUndefined                        func(val uintptr) int32
-
-	// Optional EGL + GLES2 readback path (for DMA-BUF -> CPU fallback on drivers
-	// where gbm_bo_map fails, such as NVIDIA tiled buffers).
-	eglGetProcAddress           func(name *byte) uintptr
-	eglBindAPI                  func(api uint32) uint32
-	eglChooseConfig             func(dpy uintptr, attribList *int32, configs *uintptr, configSize int32, numConfig *int32) uint32
-	eglCreateContext            func(dpy, config, shareCtx uintptr, attribList *int32) uintptr
-	eglDestroyContext           func(dpy, ctx uintptr) uint32
-	eglMakeCurrent              func(dpy, draw, read, ctx uintptr) uint32
-	glGenTextures               func(n int32, tex *uint32)
-	glDeleteTextures            func(n int32, tex *uint32)
-	glBindTexture               func(target, tex uint32)
-	glGenFramebuffers           func(n int32, fbo *uint32)
-	glDeleteFramebuffers        func(n int32, fbo *uint32)
-	glBindFramebuffer           func(target, fbo uint32)
-	glFramebufferTexture2D      func(target, attachment, texTarget, tex uint32, level int32)
-	glCheckFramebufferStatus    func(target uint32) uint32
-	glReadPixels                func(x, y, w, h int32, format, typ uint32, data *byte)
-	glEGLImageTargetTexture2DOE func(target uint32, image uintptr)
 }
 
 var (
@@ -471,13 +825,13 @@ func initWPELib() (*wpeLib, error) {
 		l.handleGLES = hGLES
 	}
 
-	if err := l.bindSymbols(); err != nil {
-		return nil, fmt.Errorf("%w: bind WPE symbols: %v", protocol.ErrRuntimeUnavailable, err)
+	if err := l.resolveSymbols(); err != nil {
+		return nil, fmt.Errorf("%w: resolve WPE symbols: %v", protocol.ErrRuntimeUnavailable, err)
 	}
 
-	l.major = l.webkitGetMajorVersion()
-	l.minor = l.webkitGetMinorVersion()
-	l.micro = l.webkitGetMicroVersion()
+	l.major = webkitGetMajorVersion()
+	l.minor = webkitGetMinorVersion()
+	l.micro = webkitGetMicroVersion()
 	l.version = fmt.Sprintf("%d.%d.%d", l.major, l.minor, l.micro)
 
 	if !l.hasPlatform {
@@ -527,16 +881,16 @@ func companionPaths(wpePath string, names ...string) []string {
 	return out
 }
 
-func registerRequired(fptr any, handle uintptr, name string) error {
+func resolveRequired(dst *uintptr, handle uintptr, name string) error {
 	sym, err := purego.Dlsym(handle, name)
 	if err != nil || sym == 0 {
 		return fmt.Errorf("missing symbol %s", name)
 	}
-	purego.RegisterFunc(fptr, sym)
+	*dst = sym
 	return nil
 }
 
-func registerOptional(fptr any, handle uintptr, name string) bool {
+func resolveOptional(dst *uintptr, handle uintptr, name string) bool {
 	if handle == 0 {
 		return false
 	}
@@ -544,204 +898,186 @@ func registerOptional(fptr any, handle uintptr, name string) bool {
 	if err != nil || sym == 0 {
 		return false
 	}
-	purego.RegisterFunc(fptr, sym)
+	*dst = sym
 	return true
 }
 
-func (l *wpeLib) bindSymbols() error {
+func (l *wpeLib) resolveSymbols() error {
 	var firstErr error
-	req := func(fptr any, h uintptr, name string) {
+	req := func(dst *uintptr, h uintptr, name string) {
 		if firstErr != nil {
 			return
 		}
-		if err := registerRequired(fptr, h, name); err != nil {
+		if err := resolveRequired(dst, h, name); err != nil {
 			firstErr = err
 		}
 	}
 
 	// GLib
-	req(&l.gMainContextDefault, l.handleGLib, "g_main_context_default")
-	req(&l.gMainContextAcquire, l.handleGLib, "g_main_context_acquire")
-	req(&l.gMainContextRelease, l.handleGLib, "g_main_context_release")
-	req(&l.gMainContextInvokeFull, l.handleGLib, "g_main_context_invoke_full")
-	req(&l.gMainLoopNew, l.handleGLib, "g_main_loop_new")
-	req(&l.gMainLoopRun, l.handleGLib, "g_main_loop_run")
-	req(&l.gMainLoopQuit, l.handleGLib, "g_main_loop_quit")
-	req(&l.gMainLoopUnref, l.handleGLib, "g_main_loop_unref")
-	req(&l.gBytesGetData, l.handleGLib, "g_bytes_get_data")
-	req(&l.gBytesUnref, l.handleGLib, "g_bytes_unref")
-	req(&l.gErrorFree, l.handleGLib, "g_error_free")
-	req(&l.gErrorNewLiteral, l.handleGLib, "g_error_new_literal")
-	req(&l.gQuarkFromString, l.handleGLib, "g_quark_from_string")
-	req(&l.gMalloc, l.handleGLib, "g_malloc")
-	req(&l.gFree, l.handleGLib, "g_free")
-	req(&l.gSourceRemove, l.handleGLib, "g_source_remove")
-	if sym, err := purego.Dlsym(l.handleGLib, "g_free"); err == nil {
-		l.symGFree = sym
-	}
+	req(&symGMainContextDefault, l.handleGLib, "g_main_context_default")
+	req(&symGMainContextAcquire, l.handleGLib, "g_main_context_acquire")
+	req(&symGMainContextRelease, l.handleGLib, "g_main_context_release")
+	req(&symGMainContextInvokeFull, l.handleGLib, "g_main_context_invoke_full")
+	req(&symGMainLoopNew, l.handleGLib, "g_main_loop_new")
+	req(&symGMainLoopRun, l.handleGLib, "g_main_loop_run")
+	req(&symGMainLoopUnref, l.handleGLib, "g_main_loop_unref")
+	req(&symGBytesGetData, l.handleGLib, "g_bytes_get_data")
+	req(&symGBytesUnref, l.handleGLib, "g_bytes_unref")
+	req(&symGErrorFree, l.handleGLib, "g_error_free")
+	req(&symGErrorNewLiteral, l.handleGLib, "g_error_new_literal")
+	req(&symGQuarkFromString, l.handleGLib, "g_quark_from_string")
+	req(&symGMalloc, l.handleGLib, "g_malloc")
+	req(&symGFree, l.handleGLib, "g_free")
 
 	// GObject
-	req(&l.gObjectNewWithProperties, l.handleGObj, "g_object_new_with_properties")
-	req(&l.gObjectRef, l.handleGObj, "g_object_ref")
-	req(&l.gObjectRefSink, l.handleGObj, "g_object_ref_sink")
-	req(&l.gObjectUnref, l.handleGObj, "g_object_unref")
-	req(&l.gValueInit, l.handleGObj, "g_value_init")
-	req(&l.gValueSetObject, l.handleGObj, "g_value_set_object")
-	req(&l.gValueSetEnum, l.handleGObj, "g_value_set_enum")
-	req(&l.gValueSetInt, l.handleGObj, "g_value_set_int")
-	req(&l.gValueSetBoolean, l.handleGObj, "g_value_set_boolean")
-	req(&l.gValueUnset, l.handleGObj, "g_value_unset")
-	req(&l.gSignalConnectData, l.handleGObj, "g_signal_connect_data")
-	req(&l.gSignalHandlerDisconnect, l.handleGObj, "g_signal_handler_disconnect")
-	req(&l.gTypeCheckInstanceIsA, l.handleGObj, "g_type_check_instance_is_a")
-	req(&l.gTypeClassRef, l.handleGObj, "g_type_class_ref")
-	req(&l.gTypeClassUnref, l.handleGObj, "g_type_class_unref")
+	req(&symGObjectNewWithProperties, l.handleGObj, "g_object_new_with_properties")
+	req(&symGObjectRef, l.handleGObj, "g_object_ref")
+	req(&symGObjectUnref, l.handleGObj, "g_object_unref")
+	req(&symGValueInit, l.handleGObj, "g_value_init")
+	req(&symGValueSetObject, l.handleGObj, "g_value_set_object")
+	req(&symGValueSetEnum, l.handleGObj, "g_value_set_enum")
+	req(&symGValueUnset, l.handleGObj, "g_value_unset")
+	req(&symGSignalConnectData, l.handleGObj, "g_signal_connect_data")
+	req(&symGSignalHandlerDisconnect, l.handleGObj, "g_signal_handler_disconnect")
+	req(&symGTypeCheckInstanceIsA, l.handleGObj, "g_type_check_instance_is_a")
+	req(&symGTypeClassRef, l.handleGObj, "g_type_class_ref")
 
 	// GIO
-	req(&l.gCancellableNew, l.handleGIO, "g_cancellable_new")
-	req(&l.gCancellableCancel, l.handleGIO, "g_cancellable_cancel")
-	req(&l.gMemoryInputStreamNewFromData, l.handleGIO, "g_memory_input_stream_new_from_data")
-	req(&l.gInputStreamReadAll, l.handleGIO, "g_input_stream_read_all")
+	req(&symGCancellableNew, l.handleGIO, "g_cancellable_new")
+	req(&symGCancellableCancel, l.handleGIO, "g_cancellable_cancel")
+	req(&symGMemoryInputStreamNewFromData, l.handleGIO, "g_memory_input_stream_new_from_data")
+	req(&symGInputStreamReadAll, l.handleGIO, "g_input_stream_read_all")
 
 	// libsoup-3.0 (optional if symbol is in WPE/global namespace)
 	soupH := l.handleSoup
 	if soupH == 0 {
 		soupH = l.handleWPE
 	}
-	registerOptional(&l.soupMessageHeadersNew, soupH, "soup_message_headers_new")
-	registerOptional(&l.soupMessageHeadersUnref, soupH, "soup_message_headers_unref")
-	registerOptional(&l.soupMessageHeadersAppend, soupH, "soup_message_headers_append")
-	registerOptional(&l.soupMessageHeadersForeach, soupH, "soup_message_headers_foreach")
+	resolveOptional(&symSoupMessageHeadersNew, soupH, "soup_message_headers_new")
+	resolveOptional(&symSoupMessageHeadersAppend, soupH, "soup_message_headers_append")
+	resolveOptional(&symSoupMessageHeadersForeach, soupH, "soup_message_headers_foreach")
 
 	// WebKit version & core API
-	req(&l.webkitGetMajorVersion, l.handleWPE, "webkit_get_major_version")
-	req(&l.webkitGetMinorVersion, l.handleWPE, "webkit_get_minor_version")
-	req(&l.webkitGetMicroVersion, l.handleWPE, "webkit_get_micro_version")
-	req(&l.webkitWebViewGetType, l.handleWPE, "webkit_web_view_get_type")
-	req(&l.webkitWebViewLoadURI, l.handleWPE, "webkit_web_view_load_uri")
-	req(&l.webkitWebViewLoadHTML, l.handleWPE, "webkit_web_view_load_html")
-	req(&l.webkitWebViewReload, l.handleWPE, "webkit_web_view_reload")
-	req(&l.webkitWebViewReloadBypassCache, l.handleWPE, "webkit_web_view_reload_bypass_cache")
-	req(&l.webkitWebViewStopLoading, l.handleWPE, "webkit_web_view_stop_loading")
-	req(&l.webkitWebViewGoBack, l.handleWPE, "webkit_web_view_go_back")
-	req(&l.webkitWebViewGoForward, l.handleWPE, "webkit_web_view_go_forward")
-	req(&l.webkitWebViewCanGoBack, l.handleWPE, "webkit_web_view_can_go_back")
-	req(&l.webkitWebViewCanGoForward, l.handleWPE, "webkit_web_view_can_go_forward")
-	req(&l.webkitWebViewGetURI, l.handleWPE, "webkit_web_view_get_uri")
-	req(&l.webkitWebViewGetTitle, l.handleWPE, "webkit_web_view_get_title")
-	req(&l.webkitWebViewIsLoading, l.handleWPE, "webkit_web_view_is_loading")
-	req(&l.webkitWebViewSetBackgroundColor, l.handleWPE, "webkit_web_view_set_background_color")
-	req(&l.webkitWebViewSetZoomLevel, l.handleWPE, "webkit_web_view_set_zoom_level")
-	req(&l.webkitWebViewGetZoomLevel, l.handleWPE, "webkit_web_view_get_zoom_level")
-	req(&l.webkitWebViewSetIsMuted, l.handleWPE, "webkit_web_view_set_is_muted")
-	req(&l.webkitWebViewGetIsMuted, l.handleWPE, "webkit_web_view_get_is_muted")
-	registerOptional(&l.webkitWebViewToggleInspector, l.handleWPE, "webkit_web_view_toggle_inspector")
-	registerOptional(&l.webkitWebViewExecEditingCmdWithArg, l.handleWPE, "webkit_web_view_execute_editing_command_with_argument")
-	req(&l.webkitWebViewEvaluateJS, l.handleWPE, "webkit_web_view_evaluate_javascript")
-	req(&l.webkitWebViewEvaluateJSFinish, l.handleWPE, "webkit_web_view_evaluate_javascript_finish")
-	req(&l.webkitWebViewCallAsyncJSFunc, l.handleWPE, "webkit_web_view_call_async_javascript_function")
-	req(&l.webkitWebViewCallAsyncJSFuncFinish, l.handleWPE, "webkit_web_view_call_async_javascript_function_finish")
-	req(&l.webkitWebViewGetSnapshot, l.handleWPE, "webkit_web_view_get_snapshot")
-	req(&l.webkitWebViewGetSnapshotFinish, l.handleWPE, "webkit_web_view_get_snapshot_finish")
-	req(&l.webkitImageGetWidth, l.handleWPE, "webkit_image_get_width")
-	req(&l.webkitImageGetHeight, l.handleWPE, "webkit_image_get_height")
-	req(&l.webkitImageGetStride, l.handleWPE, "webkit_image_get_stride")
-	req(&l.webkitImageAsBytes, l.handleWPE, "webkit_image_as_bytes")
-	req(&l.webkitWebContextNew, l.handleWPE, "webkit_web_context_new")
-	registerOptional(&l.webkitWebContextAddPathToSandbox, l.handleWPE, "webkit_web_context_add_path_to_sandbox")
-	req(&l.webkitWebContextGetSecurityManager, l.handleWPE, "webkit_web_context_get_security_manager")
-	req(&l.webkitWebContextRegisterURIScheme, l.handleWPE, "webkit_web_context_register_uri_scheme")
-	req(&l.webkitSecurityManagerRegisterSecure, l.handleWPE, "webkit_security_manager_register_uri_scheme_as_secure")
-	req(&l.webkitSecurityManagerRegisterCORS, l.handleWPE, "webkit_security_manager_register_uri_scheme_as_cors_enabled")
-	req(&l.webkitNetworkSessionGetDefault, l.handleWPE, "webkit_network_session_get_default")
-	req(&l.webkitNetworkSessionNew, l.handleWPE, "webkit_network_session_new")
-	req(&l.webkitNetworkSessionNewEphemeral, l.handleWPE, "webkit_network_session_new_ephemeral")
-	req(&l.webkitNetworkSessionGetWebsiteDataManager, l.handleWPE, "webkit_network_session_get_website_data_manager")
-	req(&l.webkitWebsiteDataManagerClear, l.handleWPE, "webkit_website_data_manager_clear")
-	req(&l.webkitWebsiteDataManagerClearFinish, l.handleWPE, "webkit_website_data_manager_clear_finish")
-	req(&l.webkitUserContentManagerNew, l.handleWPE, "webkit_user_content_manager_new")
-	req(&l.webkitUserContentManagerRegisterMsgHandler, l.handleWPE, "webkit_user_content_manager_register_script_message_handler")
-	req(&l.webkitUserContentManagerUnregisterMsg, l.handleWPE, "webkit_user_content_manager_unregister_script_message_handler")
-	req(&l.webkitUserContentManagerAddScript, l.handleWPE, "webkit_user_content_manager_add_script")
-	req(&l.webkitUserContentManagerRemoveAllScripts, l.handleWPE, "webkit_user_content_manager_remove_all_scripts")
-	req(&l.webkitUserScriptNew, l.handleWPE, "webkit_user_script_new")
-	req(&l.webkitUserScriptUnref, l.handleWPE, "webkit_user_script_unref")
-	req(&l.webkitSettingsNew, l.handleWPE, "webkit_settings_new")
-	req(&l.webkitSettingsSetEnableDeveloperExtras, l.handleWPE, "webkit_settings_set_enable_developer_extras")
-	req(&l.webkitSettingsSetUserAgent, l.handleWPE, "webkit_settings_set_user_agent")
-	req(&l.webkitSettingsSetMediaPlaybackRequiresGest, l.handleWPE, "webkit_settings_set_media_playback_requires_user_gesture")
-	req(&l.webkitSettingsSetJSCanOpenWindowsAuto, l.handleWPE, "webkit_settings_set_javascript_can_open_windows_automatically")
-	registerOptional(&l.webkitWebsitePoliciesGetType, l.handleWPE, "webkit_website_policies_get_type")
-	registerOptional(&l.webkitAutoplayPolicyGetType, l.handleWPE, "webkit_autoplay_policy_get_type")
-	req(&l.webkitURISchemeRequestGetURI, l.handleWPE, "webkit_uri_scheme_request_get_uri")
-	req(&l.webkitURISchemeRequestGetHTTPMethod, l.handleWPE, "webkit_uri_scheme_request_get_http_method")
-	req(&l.webkitURISchemeRequestGetHTTPHeaders, l.handleWPE, "webkit_uri_scheme_request_get_http_headers")
-	registerOptional(&l.webkitURISchemeRequestGetHTTPBody, l.handleWPE, "webkit_uri_scheme_request_get_http_body")
-	req(&l.webkitURISchemeRequestFinishWithResponse, l.handleWPE, "webkit_uri_scheme_request_finish_with_response")
-	req(&l.webkitURISchemeRequestFinishError, l.handleWPE, "webkit_uri_scheme_request_finish_error")
-	req(&l.webkitURISchemeResponseNew, l.handleWPE, "webkit_uri_scheme_response_new")
-	req(&l.webkitURISchemeResponseSetStatus, l.handleWPE, "webkit_uri_scheme_response_set_status")
-	req(&l.webkitURISchemeResponseSetContentType, l.handleWPE, "webkit_uri_scheme_response_set_content_type")
-	req(&l.webkitURISchemeResponseSetHTTPHeaders, l.handleWPE, "webkit_uri_scheme_response_set_http_headers")
-	req(&l.webkitPolicyDecisionUse, l.handleWPE, "webkit_policy_decision_use")
-	req(&l.webkitPolicyDecisionIgnore, l.handleWPE, "webkit_policy_decision_ignore")
-	req(&l.webkitNavigationPolicyDecisionGetNavAction, l.handleWPE, "webkit_navigation_policy_decision_get_navigation_action")
-	req(&l.webkitNavigationActionGetRequest, l.handleWPE, "webkit_navigation_action_get_request")
-	req(&l.webkitNavigationActionIsUserGesture, l.handleWPE, "webkit_navigation_action_is_user_gesture")
-	registerOptional(&l.webkitNavigationActionGetFrameName, l.handleWPE, "webkit_navigation_action_get_frame_name")
-	req(&l.webkitURIRequestGetURI, l.handleWPE, "webkit_uri_request_get_uri")
-	req(&l.jscValueToString, l.handleWPE, "jsc_value_to_string")
-	registerOptional(&l.jscValueToJSON, l.handleWPE, "jsc_value_to_json")
-	req(&l.jscValueIsString, l.handleWPE, "jsc_value_is_string")
-	req(&l.jscValueIsNull, l.handleWPE, "jsc_value_is_null")
-	req(&l.jscValueIsUndefined, l.handleWPE, "jsc_value_is_undefined")
+	req(&symWebKitGetMajorVersion, l.handleWPE, "webkit_get_major_version")
+	req(&symWebKitGetMinorVersion, l.handleWPE, "webkit_get_minor_version")
+	req(&symWebKitGetMicroVersion, l.handleWPE, "webkit_get_micro_version")
+	req(&symWebKitWebViewGetType, l.handleWPE, "webkit_web_view_get_type")
+	req(&symWebKitWebViewLoadURI, l.handleWPE, "webkit_web_view_load_uri")
+	req(&symWebKitWebViewLoadHTML, l.handleWPE, "webkit_web_view_load_html")
+	req(&symWebKitWebViewReload, l.handleWPE, "webkit_web_view_reload")
+	req(&symWebKitWebViewReloadBypassCache, l.handleWPE, "webkit_web_view_reload_bypass_cache")
+	req(&symWebKitWebViewStopLoading, l.handleWPE, "webkit_web_view_stop_loading")
+	req(&symWebKitWebViewGoBack, l.handleWPE, "webkit_web_view_go_back")
+	req(&symWebKitWebViewGoForward, l.handleWPE, "webkit_web_view_go_forward")
+	req(&symWebKitWebViewCanGoBack, l.handleWPE, "webkit_web_view_can_go_back")
+	req(&symWebKitWebViewCanGoForward, l.handleWPE, "webkit_web_view_can_go_forward")
+	req(&symWebKitWebViewGetURI, l.handleWPE, "webkit_web_view_get_uri")
+	req(&symWebKitWebViewGetTitle, l.handleWPE, "webkit_web_view_get_title")
+	req(&symWebKitWebViewIsLoading, l.handleWPE, "webkit_web_view_is_loading")
+	req(&symWebKitWebViewSetBackgroundColor, l.handleWPE, "webkit_web_view_set_background_color")
+	req(&symWebKitWebViewSetZoomLevel, l.handleWPE, "webkit_web_view_set_zoom_level")
+	req(&symWebKitWebViewSetIsMuted, l.handleWPE, "webkit_web_view_set_is_muted")
+	resolveOptional(&symWebKitWebViewToggleInspector, l.handleWPE, "webkit_web_view_toggle_inspector")
+	resolveOptional(&symWebKitWebViewExecEditingCmdWithArg, l.handleWPE, "webkit_web_view_execute_editing_command_with_argument")
+	req(&symWebKitWebViewEvaluateJS, l.handleWPE, "webkit_web_view_evaluate_javascript")
+	req(&symWebKitWebViewCallAsyncJSFunc, l.handleWPE, "webkit_web_view_call_async_javascript_function")
+	req(&symWebKitWebViewCallAsyncJSFuncFinish, l.handleWPE, "webkit_web_view_call_async_javascript_function_finish")
+	req(&symWebKitWebViewGetSnapshot, l.handleWPE, "webkit_web_view_get_snapshot")
+	req(&symWebKitWebViewGetSnapshotFinish, l.handleWPE, "webkit_web_view_get_snapshot_finish")
+	req(&symWebKitImageGetWidth, l.handleWPE, "webkit_image_get_width")
+	req(&symWebKitImageGetHeight, l.handleWPE, "webkit_image_get_height")
+	req(&symWebKitImageGetStride, l.handleWPE, "webkit_image_get_stride")
+	req(&symWebKitImageAsBytes, l.handleWPE, "webkit_image_as_bytes")
+	req(&symWebKitWebContextNew, l.handleWPE, "webkit_web_context_new")
+	resolveOptional(&symWebKitWebContextAddPathToSandbox, l.handleWPE, "webkit_web_context_add_path_to_sandbox")
+	req(&symWebKitWebContextGetSecurityManager, l.handleWPE, "webkit_web_context_get_security_manager")
+	req(&symWebKitWebContextRegisterURIScheme, l.handleWPE, "webkit_web_context_register_uri_scheme")
+	req(&symWebKitSecurityManagerRegisterSecure, l.handleWPE, "webkit_security_manager_register_uri_scheme_as_secure")
+	req(&symWebKitSecurityManagerRegisterCORS, l.handleWPE, "webkit_security_manager_register_uri_scheme_as_cors_enabled")
+	req(&symWebKitNetworkSessionGetDefault, l.handleWPE, "webkit_network_session_get_default")
+	req(&symWebKitNetworkSessionNew, l.handleWPE, "webkit_network_session_new")
+	req(&symWebKitNetworkSessionNewEphemeral, l.handleWPE, "webkit_network_session_new_ephemeral")
+	req(&symWebKitNetworkSessionGetWebsiteDataManager, l.handleWPE, "webkit_network_session_get_website_data_manager")
+	req(&symWebKitWebsiteDataManagerClear, l.handleWPE, "webkit_website_data_manager_clear")
+	req(&symWebKitWebsiteDataManagerClearFinish, l.handleWPE, "webkit_website_data_manager_clear_finish")
+	req(&symWebKitUserContentManagerNew, l.handleWPE, "webkit_user_content_manager_new")
+	req(&symWebKitUserContentManagerRegisterMsgHandler, l.handleWPE, "webkit_user_content_manager_register_script_message_handler")
+	req(&symWebKitUserContentManagerUnregisterMsg, l.handleWPE, "webkit_user_content_manager_unregister_script_message_handler")
+	req(&symWebKitUserContentManagerAddScript, l.handleWPE, "webkit_user_content_manager_add_script")
+	req(&symWebKitUserContentManagerRemoveAllScripts, l.handleWPE, "webkit_user_content_manager_remove_all_scripts")
+	req(&symWebKitUserScriptNew, l.handleWPE, "webkit_user_script_new")
+	req(&symWebKitUserScriptUnref, l.handleWPE, "webkit_user_script_unref")
+	req(&symWebKitSettingsNew, l.handleWPE, "webkit_settings_new")
+	req(&symWebKitSettingsSetEnableDeveloperExtras, l.handleWPE, "webkit_settings_set_enable_developer_extras")
+	req(&symWebKitSettingsSetUserAgent, l.handleWPE, "webkit_settings_set_user_agent")
+	req(&symWebKitSettingsSetMediaPlaybackRequiresGest, l.handleWPE, "webkit_settings_set_media_playback_requires_user_gesture")
+	req(&symWebKitSettingsSetJSCanOpenWindowsAuto, l.handleWPE, "webkit_settings_set_javascript_can_open_windows_automatically")
+	resolveOptional(&symWebKitWebsitePoliciesGetType, l.handleWPE, "webkit_website_policies_get_type")
+	resolveOptional(&symWebKitAutoplayPolicyGetType, l.handleWPE, "webkit_autoplay_policy_get_type")
+	req(&symWebKitURISchemeRequestGetURI, l.handleWPE, "webkit_uri_scheme_request_get_uri")
+	req(&symWebKitURISchemeRequestGetHTTPMethod, l.handleWPE, "webkit_uri_scheme_request_get_http_method")
+	req(&symWebKitURISchemeRequestGetHTTPHeaders, l.handleWPE, "webkit_uri_scheme_request_get_http_headers")
+	resolveOptional(&symWebKitURISchemeRequestGetHTTPBody, l.handleWPE, "webkit_uri_scheme_request_get_http_body")
+	req(&symWebKitURISchemeRequestFinishWithResponse, l.handleWPE, "webkit_uri_scheme_request_finish_with_response")
+	req(&symWebKitURISchemeRequestFinishError, l.handleWPE, "webkit_uri_scheme_request_finish_error")
+	req(&symWebKitURISchemeResponseNew, l.handleWPE, "webkit_uri_scheme_response_new")
+	req(&symWebKitURISchemeResponseSetStatus, l.handleWPE, "webkit_uri_scheme_response_set_status")
+	req(&symWebKitURISchemeResponseSetContentType, l.handleWPE, "webkit_uri_scheme_response_set_content_type")
+	req(&symWebKitURISchemeResponseSetHTTPHeaders, l.handleWPE, "webkit_uri_scheme_response_set_http_headers")
+	req(&symWebKitPolicyDecisionUse, l.handleWPE, "webkit_policy_decision_use")
+	req(&symWebKitPolicyDecisionIgnore, l.handleWPE, "webkit_policy_decision_ignore")
+	req(&symWebKitNavigationPolicyDecisionGetNavAction, l.handleWPE, "webkit_navigation_policy_decision_get_navigation_action")
+	req(&symWebKitNavigationActionGetRequest, l.handleWPE, "webkit_navigation_action_get_request")
+	req(&symWebKitNavigationActionIsUserGesture, l.handleWPE, "webkit_navigation_action_is_user_gesture")
+	resolveOptional(&symWebKitNavigationActionGetFrameName, l.handleWPE, "webkit_navigation_action_get_frame_name")
+	req(&symWebKitURIRequestGetURI, l.handleWPE, "webkit_uri_request_get_uri")
+	req(&symJSCValueToString, l.handleWPE, "jsc_value_to_string")
+	resolveOptional(&symJSCValueToJSON, l.handleWPE, "jsc_value_to_json")
+	req(&symJSCValueIsString, l.handleWPE, "jsc_value_is_string")
 
 	if firstErr != nil {
 		return firstErr
 	}
 
 	// WPEPlatform API (present in WPE WebKit >= 2.50)
-	if registerOptional(&l.wpeDisplayHeadlessNew, l.handleWPE, "wpe_display_headless_new") &&
-		registerOptional(&l.webkitWebViewGetWPEView, l.handleWPE, "webkit_web_view_get_wpe_view") {
-		req(&l.wpeDisplayConnect, l.handleWPE, "wpe_display_connect")
-		req(&l.wpeDisplaySetPrimary, l.handleWPE, "wpe_display_set_primary")
-		req(&l.wpeDisplayGetEGLDisplay, l.handleWPE, "wpe_display_get_egl_display")
-		req(&l.wpeDisplayGetDRMDevice, l.handleWPE, "wpe_display_get_drm_device")
-		req(&l.wpeViewHeadlessGetType, l.handleWPE, "wpe_view_headless_get_type")
-		req(&l.wpeViewGetToplevel, l.handleWPE, "wpe_view_get_toplevel")
-		req(&l.wpeViewGetWidth, l.handleWPE, "wpe_view_get_width")
-		req(&l.wpeViewGetHeight, l.handleWPE, "wpe_view_get_height")
-		req(&l.wpeViewResized, l.handleWPE, "wpe_view_resized")
-		req(&l.wpeViewSetVisible, l.handleWPE, "wpe_view_set_visible")
-		req(&l.wpeViewMap, l.handleWPE, "wpe_view_map")
-		req(&l.wpeViewUnmap, l.handleWPE, "wpe_view_unmap")
-		req(&l.wpeViewClosed, l.handleWPE, "wpe_view_closed")
-		req(&l.wpeViewFocusIn, l.handleWPE, "wpe_view_focus_in")
-		req(&l.wpeViewFocusOut, l.handleWPE, "wpe_view_focus_out")
-		req(&l.wpeViewBufferRendered, l.handleWPE, "wpe_view_buffer_rendered")
-		req(&l.wpeViewBufferReleased, l.handleWPE, "wpe_view_buffer_released")
-		req(&l.wpeViewEvent, l.handleWPE, "wpe_view_event")
-		req(&l.wpeToplevelResize, l.handleWPE, "wpe_toplevel_resize")
-		req(&l.wpeToplevelScaleChanged, l.handleWPE, "wpe_toplevel_scale_changed")
-		req(&l.wpeBufferGetWidth, l.handleWPE, "wpe_buffer_get_width")
-		req(&l.wpeBufferGetHeight, l.handleWPE, "wpe_buffer_get_height")
-		req(&l.wpeBufferImportToPixels, l.handleWPE, "wpe_buffer_import_to_pixels")
-		req(&l.wpeBufferImportToEGLImage, l.handleWPE, "wpe_buffer_import_to_egl_image")
-		req(&l.wpeBufferDMABufGetType, l.handleWPE, "wpe_buffer_dma_buf_get_type")
-		req(&l.wpeBufferDMABufGetFormat, l.handleWPE, "wpe_buffer_dma_buf_get_format")
-		req(&l.wpeBufferDMABufGetNPlanes, l.handleWPE, "wpe_buffer_dma_buf_get_n_planes")
-		req(&l.wpeBufferDMABufGetFD, l.handleWPE, "wpe_buffer_dma_buf_get_fd")
-		req(&l.wpeBufferDMABufGetOffset, l.handleWPE, "wpe_buffer_dma_buf_get_offset")
-		req(&l.wpeBufferDMABufGetStride, l.handleWPE, "wpe_buffer_dma_buf_get_stride")
-		req(&l.wpeBufferDMABufGetMod, l.handleWPE, "wpe_buffer_dma_buf_get_modifier")
-		req(&l.wpeBufferSHMGetType, l.handleWPE, "wpe_buffer_shm_get_type")
-		req(&l.wpeBufferSHMGetData, l.handleWPE, "wpe_buffer_shm_get_data")
-		req(&l.wpeBufferSHMGetStride, l.handleWPE, "wpe_buffer_shm_get_stride")
-		req(&l.wpeEventUnref, l.handleWPE, "wpe_event_unref")
-		req(&l.wpeEventPointerMoveNew, l.handleWPE, "wpe_event_pointer_move_new")
-		req(&l.wpeEventPointerButtonNew, l.handleWPE, "wpe_event_pointer_button_new")
-		req(&l.wpeEventScrollNew, l.handleWPE, "wpe_event_scroll_new")
-		req(&l.wpeEventKeyboardNew, l.handleWPE, "wpe_event_keyboard_new")
+	if resolveOptional(&symWPEDisplayHeadlessNew, l.handleWPE, "wpe_display_headless_new") &&
+		resolveOptional(&symWebKitWebViewGetWPEView, l.handleWPE, "webkit_web_view_get_wpe_view") {
+		req(&symWPEDisplayConnect, l.handleWPE, "wpe_display_connect")
+		req(&symWPEDisplaySetPrimary, l.handleWPE, "wpe_display_set_primary")
+		req(&symWPEDisplayGetEGLDisplay, l.handleWPE, "wpe_display_get_egl_display")
+		req(&symWPEViewHeadlessGetType, l.handleWPE, "wpe_view_headless_get_type")
+		req(&symWPEViewGetToplevel, l.handleWPE, "wpe_view_get_toplevel")
+		req(&symWPEViewResized, l.handleWPE, "wpe_view_resized")
+		req(&symWPEViewSetVisible, l.handleWPE, "wpe_view_set_visible")
+		req(&symWPEViewMap, l.handleWPE, "wpe_view_map")
+		req(&symWPEViewUnmap, l.handleWPE, "wpe_view_unmap")
+		req(&symWPEViewClosed, l.handleWPE, "wpe_view_closed")
+		req(&symWPEViewFocusIn, l.handleWPE, "wpe_view_focus_in")
+		req(&symWPEViewFocusOut, l.handleWPE, "wpe_view_focus_out")
+		req(&symWPEViewBufferRendered, l.handleWPE, "wpe_view_buffer_rendered")
+		req(&symWPEViewBufferReleased, l.handleWPE, "wpe_view_buffer_released")
+		req(&symWPEViewEvent, l.handleWPE, "wpe_view_event")
+		req(&symWPEToplevelResize, l.handleWPE, "wpe_toplevel_resize")
+		req(&symWPEToplevelScaleChanged, l.handleWPE, "wpe_toplevel_scale_changed")
+		req(&symWPEBufferGetWidth, l.handleWPE, "wpe_buffer_get_width")
+		req(&symWPEBufferGetHeight, l.handleWPE, "wpe_buffer_get_height")
+		req(&symWPEBufferImportToPixels, l.handleWPE, "wpe_buffer_import_to_pixels")
+		req(&symWPEBufferImportToEGLImage, l.handleWPE, "wpe_buffer_import_to_egl_image")
+		req(&symWPEBufferDMABufGetType, l.handleWPE, "wpe_buffer_dma_buf_get_type")
+		req(&symWPEBufferDMABufGetFormat, l.handleWPE, "wpe_buffer_dma_buf_get_format")
+		req(&symWPEBufferDMABufGetNPlanes, l.handleWPE, "wpe_buffer_dma_buf_get_n_planes")
+		req(&symWPEBufferDMABufGetFD, l.handleWPE, "wpe_buffer_dma_buf_get_fd")
+		req(&symWPEBufferDMABufGetOffset, l.handleWPE, "wpe_buffer_dma_buf_get_offset")
+		req(&symWPEBufferDMABufGetStride, l.handleWPE, "wpe_buffer_dma_buf_get_stride")
+		req(&symWPEBufferDMABufGetMod, l.handleWPE, "wpe_buffer_dma_buf_get_modifier")
+		req(&symWPEBufferSHMGetType, l.handleWPE, "wpe_buffer_shm_get_type")
+		req(&symWPEBufferSHMGetData, l.handleWPE, "wpe_buffer_shm_get_data")
+		req(&symWPEBufferSHMGetStride, l.handleWPE, "wpe_buffer_shm_get_stride")
+		req(&symWPEEventUnref, l.handleWPE, "wpe_event_unref")
+		req(&symWPEEventPointerMoveNew, l.handleWPE, "wpe_event_pointer_move_new")
+		req(&symWPEEventPointerButtonNew, l.handleWPE, "wpe_event_pointer_button_new")
+		req(&symWPEEventScrollNew, l.handleWPE, "wpe_event_scroll_new")
+		req(&symWPEEventKeyboardNew, l.handleWPE, "wpe_event_keyboard_new")
 		if firstErr != nil {
 			return firstErr
 		}
@@ -750,25 +1086,22 @@ func (l *wpeLib) bindSymbols() error {
 
 	// Optional EGL + GLES2 readback functions for GPU->CPU fallback.
 	if l.handleEGL != 0 && l.handleGLES != 0 {
-		ok := registerOptional(&l.eglGetProcAddress, l.handleEGL, "eglGetProcAddress") &&
-			registerOptional(&l.eglBindAPI, l.handleEGL, "eglBindAPI") &&
-			registerOptional(&l.eglChooseConfig, l.handleEGL, "eglChooseConfig") &&
-			registerOptional(&l.eglCreateContext, l.handleEGL, "eglCreateContext") &&
-			registerOptional(&l.eglDestroyContext, l.handleEGL, "eglDestroyContext") &&
-			registerOptional(&l.eglMakeCurrent, l.handleEGL, "eglMakeCurrent") &&
-			registerOptional(&l.glGenTextures, l.handleGLES, "glGenTextures") &&
-			registerOptional(&l.glDeleteTextures, l.handleGLES, "glDeleteTextures") &&
-			registerOptional(&l.glBindTexture, l.handleGLES, "glBindTexture") &&
-			registerOptional(&l.glGenFramebuffers, l.handleGLES, "glGenFramebuffers") &&
-			registerOptional(&l.glDeleteFramebuffers, l.handleGLES, "glDeleteFramebuffers") &&
-			registerOptional(&l.glBindFramebuffer, l.handleGLES, "glBindFramebuffer") &&
-			registerOptional(&l.glFramebufferTexture2D, l.handleGLES, "glFramebufferTexture2D") &&
-			registerOptional(&l.glCheckFramebufferStatus, l.handleGLES, "glCheckFramebufferStatus") &&
-			registerOptional(&l.glReadPixels, l.handleGLES, "glReadPixels")
+		ok := resolveOptional(&symEGLGetProcAddress, l.handleEGL, "eglGetProcAddress") &&
+			resolveOptional(&symEGLBindAPI, l.handleEGL, "eglBindAPI") &&
+			resolveOptional(&symEGLChooseConfig, l.handleEGL, "eglChooseConfig") &&
+			resolveOptional(&symEGLCreateContext, l.handleEGL, "eglCreateContext") &&
+			resolveOptional(&symEGLMakeCurrent, l.handleEGL, "eglMakeCurrent") &&
+			resolveOptional(&symGLGenTextures, l.handleGLES, "glGenTextures") &&
+			resolveOptional(&symGLBindTexture, l.handleGLES, "glBindTexture") &&
+			resolveOptional(&symGLGenFramebuffers, l.handleGLES, "glGenFramebuffers") &&
+			resolveOptional(&symGLBindFramebuffer, l.handleGLES, "glBindFramebuffer") &&
+			resolveOptional(&symGLFramebufferTexture2D, l.handleGLES, "glFramebufferTexture2D") &&
+			resolveOptional(&symGLCheckFramebufferStatus, l.handleGLES, "glCheckFramebufferStatus") &&
+			resolveOptional(&symGLReadPixels, l.handleGLES, "glReadPixels")
 		if ok {
 			symName := cStringBytes("glEGLImageTargetTexture2DOES")
-			if fn := l.eglGetProcAddress(&symName[0]); fn != 0 {
-				purego.RegisterFunc(&l.glEGLImageTargetTexture2DOE, fn)
+			if fn := eglGetProcAddress(&symName[0]); fn != 0 {
+				symGLEGLImageTargetTexture2DOE = fn
 				l.hasEGLRead = true
 			}
 		}
@@ -805,13 +1138,13 @@ func goStringFromC(ptr *byte) string {
 }
 
 // consumeGError extracts a Go error from a GLib GError** out-parameter and frees it.
-func (l *wpeLib) consumeGError(ge *gError) error {
+func consumeGError(ge *gError) error {
 	if ge == nil {
 		return nil
 	}
 	msg := goStringFromC(ge.message)
 	code := ge.code
-	l.gErrorFree(ge)
+	gErrorFree(ge)
 	if msg == "" {
 		return fmt.Errorf("glib error code %d", code)
 	}
