@@ -988,6 +988,10 @@ func (b *darwinBackend) CapturePNG(ctx context.Context) ([]byte, error) {
 
 	resCh := make(chan darwinSnapshotReply, 1)
 	startErr := b.runMain(func() error {
+		bounds := darwinMsgRect(b.web, darwinSel("bounds"))
+		if bounds.Size.Width <= 0 || bounds.Size.Height <= 0 {
+			return errors.New("etch-webview/darwin: cannot capture snapshot of empty view")
+		}
 		blk := darwinNewBlock(func(_ objc.Block, img, nserr darwinID) {
 			var rep darwinSnapshotReply
 			darwinWithPool(func() {

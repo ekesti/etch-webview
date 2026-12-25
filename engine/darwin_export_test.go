@@ -4,6 +4,7 @@ package engine
 
 import (
 	"fmt"
+	"os"
 	"sync"
 
 	"github.com/ebitengine/purego"
@@ -83,4 +84,40 @@ func DarwinSendSyntheticScrollEventForTest(wkView uintptr, deltaY int32) error {
 		})
 	})
 	return nil
+}
+
+// DarwinTerminateWebContentForTest terminates the WKWebView's child WebContent
+// XPC process (via _webProcessIdentifier + os.Process.Kill, simulating a real
+// renderer crash so WebKit fires webViewWebContentProcessDidTerminate: and fails
+// in-flight JS evaluations), falling back to direct delegate notification if
+// the PID cannot be queried.
+func DarwinTerminateWebContentForTest(be Backend) (killedRealProcess bool, err error) {
+	b, ok := be.(*darwinBackend)
+	if !ok || b == nil {
+		return false, fmt.Errorf("expected *darwinBackend")
+	}
+	var pid int
+	err = b.runMain(func() error {
+		if darwinRespondsTo(b.web, "_webProcessIdentifier") {
+			pid = int(int32(darwinSend(b.web, "_webProcessIdentifier")))
+		}
+		if pid <= 0 || pid == os.Getpid() {
+			darwinSend(b.delegate, "webViewWebContentProcessDidTerminate:", uintptr(b.web))
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	if pid > 0 && pid != os.Getpid() {
+		proc, findErr := os.FindProcess(pid)
+		if findErr != nil {
+			return false, findErr
+		}
+		if killErr := proc.Kill(); killErr != nil {
+			return false, killErr
+		}
+		return true, nil
+	}
+	return false, nil
 }

@@ -20,6 +20,12 @@ import (
 type Options struct {
 	protocol.Options
 	protocol.Callbacks
+
+	// InitBridge, if non-nil, is called with the WebView's newly created
+	// *bridge.Bridge before the platform engine starts initial URL or HTML
+	// navigation. Register bridge.BindFunc and bridge.OnEvent handlers here so
+	// fast custom-scheme loads (e.g. embed.FS) never race startup JS -> Go RPCs.
+	InitBridge func(*bridge.Bridge)
 }
 
 // WebView owns a live platform engine.Backend and its authenticated JS <-> Go
@@ -100,6 +106,25 @@ func newWebView(opts Options, create func(protocol.Options, protocol.Callbacks) 
 	}
 	wv.bridge = br
 
+	// Invoke InitBridge before engine creation starts loading URL/HTML so
+	// handlers are registered ahead of the very first JS -> Go message.
+	if opts.InitBridge != nil {
+		initOK := false
+		defer func() {
+			if !initOK {
+				cancel()
+				_ = br.Close()
+			}
+		}()
+		opts.InitBridge(br)
+		initOK = true
+	}
+
+	// readyCh closes once wv.backend is assigned (or on creation failure via ctx)
+	// so an ultra-fast embed.FS JS -> Go RPC arriving before create() returns
+	// never observes a nil backend when sending its reply via wv.Eval.
+	readyCh := make(chan struct{})
+
 	userCB := opts.Callbacks
 	engineOpts := opts.Options
 	engineOpts.TrustedOrigins = trusted
@@ -114,6 +139,11 @@ func newWebView(opts Options, create func(protocol.Options, protocol.Callbacks) 
 	engineCB.OnMessage = func(ev protocol.MessageEvent) {
 		if br.HasSecretPrefix(ev.Body) {
 			go func() {
+				select {
+				case <-readyCh:
+				case <-ctx.Done():
+					return
+				}
 				_ = br.HandleRawMessage(ctx, ev)
 			}()
 			return
@@ -132,6 +162,7 @@ func newWebView(opts Options, create func(protocol.Options, protocol.Callbacks) 
 	be, err := create(engineOpts, engineCB)
 	if err != nil {
 		cancel()
+		close(readyCh)
 		_ = br.Close()
 		return nil, err
 	}
@@ -139,11 +170,13 @@ func newWebView(opts Options, create func(protocol.Options, protocol.Callbacks) 
 	wv.mu.Lock()
 	if wv.closed {
 		wv.mu.Unlock()
+		close(readyCh)
 		_ = be.Close()
 		return nil, protocol.ErrClosed
 	}
 	wv.backend = be
 	wv.mu.Unlock()
+	close(readyCh)
 	return wv, nil
 }
 

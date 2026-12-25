@@ -155,6 +155,25 @@ type TextureBackend interface {
 	Cursor() input.Cursor
 }
 
+// CompositionBackend is optionally implemented by texture-backed WebView engines
+// (such as Linux Wayland WPE WebKit) to support inline IME preedit composition
+// alongside TextureBackend.OnTextInput.
+//
+// All offsets (caret, selStart, selEnd) are Unicode rune offsets within text.
+// Calling TextureBackend.OnTextInput while a composition is active commits the
+// text and ends the active composition.
+// All methods MUST be safe to call from any goroutine.
+type CompositionBackend interface {
+	// OnComposition starts or updates the active IME preedit (marked) text and
+	// cursor / clause selection range (in rune offsets within text).
+	// An empty text clears any active composition (equivalent to ClearComposition).
+	OnComposition(text string, caret, selStart, selEnd int)
+
+	// ClearComposition cancels or clears any active IME preedit composition
+	// without committing text (for example on Escape, cancel, or focus loss).
+	ClearComposition()
+}
+
 // newHeadlessPlatformHook may be registered by OS engine init() functions
 // (e.g. Linux WPE WebKit) to enable windowless offscreen WebView creation.
 var newHeadlessPlatformHook func(opts protocol.Options, cb protocol.Callbacks) (Backend, error)

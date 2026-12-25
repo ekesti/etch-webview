@@ -62,10 +62,169 @@ type textureMountState struct {
 	frameGen ui.State[uint64]
 	cursor   ui.State[input.Cursor]
 
+	// Inline IME composition client wired via ui.Node.TextInput when the
+	// active texture backend implements engine.CompositionBackend.
+	ime webviewIMEClient
+
 	disposed bool
 }
 
-func (st *textureMountState) bind(tb engine.TextureBackend, res ui.Resources) {
+type webviewIMEClient struct {
+	mu sync.Mutex
+
+	tb        engine.TextureBackend
+	cb        engine.CompositionBackend
+	marked    string
+	hasMarked bool
+	markedSel input.TextRange // UTF-16 range relative to marked
+	caretX    float64
+	caretY    float64
+	hasClick  bool
+}
+
+func (c *webviewIMEClient) setBackends(tb engine.TextureBackend, cb engine.CompositionBackend) {
+	c.mu.Lock()
+	var oldCB engine.CompositionBackend
+	var clearOld bool
+	if c.cb != cb {
+		oldCB = c.cb
+		clearOld = c.hasMarked
+		c.marked = ""
+		c.hasMarked = false
+		c.markedSel = input.TextRange{}
+		c.cb = cb
+	}
+	c.tb = tb
+	c.mu.Unlock()
+
+	if oldCB != nil && clearOld {
+		oldCB.ClearComposition()
+	}
+}
+
+func (c *webviewIMEClient) setClickHint(x, y float64) {
+	c.mu.Lock()
+	c.caretX = x
+	c.caretY = y
+	c.hasClick = true
+	c.mu.Unlock()
+}
+
+func (c *webviewIMEClient) TextForRange(r input.TextRange) (string, input.TextRange) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.hasMarked || c.marked == "" {
+		return "", input.TextRange{}
+	}
+	total := input.UTF16Len(c.marked)
+	r = input.NormalizeTextRange(r)
+	r.Start = max(0, min(r.Start, total))
+	r.End = max(r.Start, min(r.End, total))
+	a := input.UTF16ByteOffset(c.marked, r.Start)
+	b := input.UTF16ByteOffset(c.marked, r.End)
+	return c.marked[a:b], r
+}
+
+func (c *webviewIMEClient) Selection() input.TextSelection {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.hasMarked {
+		return input.TextSelection{}
+	}
+	return input.TextSelection{Range: c.markedSel}
+}
+
+func (c *webviewIMEClient) MarkedRange() (input.TextRange, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.hasMarked {
+		return input.TextRange{}, false
+	}
+	return input.TextRange{Start: 0, End: input.UTF16Len(c.marked)}, true
+}
+
+func (c *webviewIMEClient) ReplaceText(_ *input.TextRange, text string) {
+	c.mu.Lock()
+	tb := c.tb
+	cb := c.cb
+	wasMarked := c.hasMarked
+	c.marked = ""
+	c.hasMarked = false
+	c.markedSel = input.TextRange{}
+	c.mu.Unlock()
+
+	if text == "" {
+		if cb != nil && wasMarked {
+			cb.ClearComposition()
+		}
+		return
+	}
+	if tb != nil {
+		tb.OnTextInput(text)
+	}
+}
+
+func (c *webviewIMEClient) SetMarkedText(_ *input.TextRange, text string, sel input.TextRange) {
+	c.mu.Lock()
+	cb := c.cb
+	if text == "" {
+		wasMarked := c.hasMarked
+		c.marked = ""
+		c.hasMarked = false
+		c.markedSel = input.TextRange{}
+		c.mu.Unlock()
+		if cb != nil && wasMarked {
+			cb.ClearComposition()
+		}
+		return
+	}
+	total := input.UTF16Len(text)
+	sel = input.NormalizeTextRange(sel)
+	sel.Start = max(0, min(sel.Start, total))
+	sel.End = max(sel.Start, min(sel.End, total))
+	c.marked = text
+	c.hasMarked = true
+	c.markedSel = sel
+	c.mu.Unlock()
+
+	if cb != nil {
+		selStart := input.RunesInUTF16(text, sel.Start)
+		selEnd := input.RunesInUTF16(text, sel.End)
+		cb.OnComposition(text, selEnd, selStart, selEnd)
+	}
+}
+
+func (c *webviewIMEClient) UnmarkText() {
+	c.mu.Lock()
+	cb := c.cb
+	wasMarked := c.hasMarked
+	c.marked = ""
+	c.hasMarked = false
+	c.markedSel = input.TextRange{}
+	c.mu.Unlock()
+
+	if cb != nil && wasMarked {
+		cb.ClearComposition()
+	}
+}
+
+func (c *webviewIMEClient) BoundsForRange(r input.TextRange) (geom.RectF, input.TextRange, bool) {
+	c.mu.Lock()
+	x, y := 12.0, 12.0
+	if c.hasClick {
+		x, y = c.caretX, c.caretY
+	}
+	c.mu.Unlock()
+	return geom.RectF{X: x, Y: y, W: 1, H: 20}, r, true
+}
+
+func (c *webviewIMEClient) IndexForPoint(float64, float64) (int, bool) {
+	return 0, false
+}
+
+var _ input.TextInputClient = (*webviewIMEClient)(nil)
+
+func (st *textureMountState) bind(tb engine.TextureBackend, cb engine.CompositionBackend, res ui.Resources) {
 	var oldTB engine.TextureBackend
 	var oldRes ui.Resources
 	var oldTex gpu.TextureHandle
@@ -104,6 +263,7 @@ func (st *textureMountState) bind(tb engine.TextureBackend, res ui.Resources) {
 		oldTB.SetOnFrame(nil)
 	}
 	releaseResources(oldRes, oldTex, oldImg)
+	st.ime.setBackends(tb, cb)
 
 	if register {
 		tb.SetOnFrame(st.onFrame)
@@ -116,7 +276,7 @@ func (st *textureMountState) bind(tb engine.TextureBackend, res ui.Resources) {
 }
 
 func (st *textureMountState) detach() {
-	st.bind(nil, nil)
+	st.bind(nil, nil, nil)
 }
 
 // Dispose implements Etch's ui.Use deterministic unmount hook.
@@ -135,6 +295,7 @@ func (st *textureMountState) Dispose() {
 	st.activeKind = engine.TextureFrameNone
 	st.mu.Unlock()
 
+	st.ime.setBackends(nil, nil)
 	if oldTB != nil {
 		oldTB.SetOnFrame(nil)
 	}
@@ -487,12 +648,53 @@ func Render(c *ui.Ctx, wv *WebView, opts ...RenderOptions) ui.Node {
 			return ui.NativeView(c, nv)
 		}
 		if tb, ok := be.(engine.TextureBackend); ok {
-			texState.bind(tb, c.Resources())
+			cb, _ := be.(engine.CompositionBackend)
+			texState.bind(tb, cb, c.Resources())
 			scale := float64(c.Scale())
 			if scale <= 0 {
 				scale = 1
 			}
-			return ui.Box(c).
+			inp := ui.Input{
+				Opaque: true,
+				OnPointerMove: func(ev *ui.InputEvent) {
+					tb.OnPointerMove(float64(ev.LocalX), float64(ev.LocalY), ev.Buttons, ev.Mods)
+					texState.syncCursor(tb)
+				},
+				OnPointerDown: func(ev *ui.InputEvent) {
+					texState.ime.setClickHint(float64(ev.LocalX), float64(ev.LocalY))
+					tb.OnPointerDown(float64(ev.LocalX), float64(ev.LocalY), ev.Button, ev.Clicks, ev.Mods)
+					texState.syncCursor(tb)
+				},
+				OnPointerUp: func(ev *ui.InputEvent) {
+					tb.OnPointerUp(float64(ev.LocalX), float64(ev.LocalY), ev.Button, ev.Mods)
+					texState.syncCursor(tb)
+				},
+				OnPointerHover: func(entered bool, _ *ui.InputEvent) {
+					if !entered {
+						tb.OnPointerLeave()
+					} else {
+						texState.syncCursor(tb)
+					}
+				},
+				OnScroll: func(ev *ui.InputEvent) {
+					if tb.OnScroll(float64(ev.LocalX), float64(ev.LocalY), float64(ev.DX), float64(ev.DY), ev.Precise, ev.ScrollPhase, ev.Mods) {
+						ev.StopPropagation()
+						ev.PreventDefault()
+					}
+				},
+				OnKeyDown: func(ev *ui.InputEvent) {
+					tb.OnKeyDown(ev.Key, ev.PhysicalKey, ev.Code, ev.Mods, ev.Repeat)
+				},
+				OnKeyUp: func(ev *ui.InputEvent) {
+					tb.OnKeyUp(ev.Key, ev.PhysicalKey, ev.Code, ev.Mods)
+				},
+			}
+			if cb == nil {
+				inp.OnTextInput = func(ev *ui.InputEvent) {
+					tb.OnTextInput(ev.Text)
+				}
+			}
+			box := ui.Box(c).
 				AlignSelf(ui.AlignStretch).
 				Focusable().
 				OnFocus(func(bool) { tb.OnFocus(true) }).
@@ -500,67 +702,36 @@ func Render(c *ui.Ctx, wv *WebView, opts ...RenderOptions) ui.Node {
 				OnLayout(func(bounds, _ geom.RectF) {
 					texState.handleResize(bounds.W, bounds.H, scale)
 				}).
-				Input(ui.Input{
-					Opaque: true,
-					OnPointerMove: func(ev *ui.InputEvent) {
-						tb.OnPointerMove(float64(ev.LocalX), float64(ev.LocalY), ev.Buttons, ev.Mods)
-						texState.syncCursor(tb)
-					},
-					OnPointerDown: func(ev *ui.InputEvent) {
-						tb.OnPointerDown(float64(ev.LocalX), float64(ev.LocalY), ev.Button, ev.Clicks, ev.Mods)
-						texState.syncCursor(tb)
-					},
-					OnPointerUp: func(ev *ui.InputEvent) {
-						tb.OnPointerUp(float64(ev.LocalX), float64(ev.LocalY), ev.Button, ev.Mods)
-						texState.syncCursor(tb)
-					},
-					OnPointerHover: func(entered bool, _ *ui.InputEvent) {
-						if !entered {
-							tb.OnPointerLeave()
-						} else {
-							texState.syncCursor(tb)
-						}
-					},
-					OnScroll: func(ev *ui.InputEvent) {
-						if tb.OnScroll(float64(ev.LocalX), float64(ev.LocalY), float64(ev.DX), float64(ev.DY), ev.Precise, ev.ScrollPhase, ev.Mods) {
-							ev.StopPropagation()
-							ev.PreventDefault()
-						}
-					},
-					OnKeyDown: func(ev *ui.InputEvent) {
-						tb.OnKeyDown(ev.Key, ev.PhysicalKey, ev.Code, ev.Mods, ev.Repeat)
-					},
-					OnKeyUp: func(ev *ui.InputEvent) {
-						tb.OnKeyUp(ev.Key, ev.PhysicalKey, ev.Code, ev.Mods)
-					},
-					OnTextInput: func(ev *ui.InputEvent) {
-						tb.OnTextInput(ev.Text)
-					},
-				}).
-				Body(func() {
-					ui.Scope(c, func(c *ui.Ctx) {
-						_ = texState.frameGen.Get(c)
-						cur := texState.cursor.Get(c)
-						snap := texState.snapshot()
-						switch snap.kind {
-						case engine.TextureFrameExternal:
-							if snap.texHandle.Valid() {
-								ui.Texture(c, snap.texHandle, ui.TextureOpts{Fit: ui.ImageFitFill}).
-									Fill().
-									Cursor(cur)
-								return
-							}
-						case engine.TextureFramePixels:
-							if snap.imgHandle.Valid() {
-								ui.Image(c, snap.imgHandle, ui.ImageOpts{Fit: ui.ImageFitFill}).
-									Fill().
-									Cursor(cur)
-								return
-							}
-						}
-						ui.Box(c).Fill().Cursor(cur)
-					})
+				Input(inp)
+			if cb != nil {
+				box = box.TextInput(ui.TextInputOpts{
+					Client: &texState.ime,
 				})
+			}
+			return box.Body(func() {
+				ui.Scope(c, func(c *ui.Ctx) {
+					_ = texState.frameGen.Get(c)
+					cur := texState.cursor.Get(c)
+					snap := texState.snapshot()
+					switch snap.kind {
+					case engine.TextureFrameExternal:
+						if snap.texHandle.Valid() {
+							ui.Texture(c, snap.texHandle, ui.TextureOpts{Fit: ui.ImageFitFill}).
+								Fill().
+								Cursor(cur)
+							return
+						}
+					case engine.TextureFramePixels:
+						if snap.imgHandle.Valid() {
+							ui.Image(c, snap.imgHandle, ui.ImageOpts{Fit: ui.ImageFitFill}).
+								Fill().
+								Cursor(cur)
+							return
+						}
+					}
+					ui.Box(c).Fill().Cursor(cur)
+				})
+			})
 		}
 	}
 

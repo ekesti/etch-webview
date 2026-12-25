@@ -231,7 +231,7 @@ func main() {
 				Schemes: []protocol.SchemeHandler{
 					{
 						Scheme:  "app",
-						Handler: http.FileServer(http.FS(subFS)),
+						Handler: protocol.WithCSP(protocol.DefaultAppCSP, http.FileServer(http.FS(subFS))),
 					},
 				},
 			},
@@ -244,37 +244,37 @@ func main() {
 					}
 				},
 			},
+			InitBridge: func(br *bridge.Bridge) {
+				bridge.BindFunc(br, "greet", func(_ context.Context, req greetReq) (greetResp, error) {
+					name := req.Name
+					if name == "" {
+						name = "World"
+					}
+					statusState.Set("Handled greet(" + name + ")")
+					return greetResp{
+						Message: "Hello, " + name + " from Go!",
+						Engine:  info.Engine,
+					}, nil
+				})
+				bridge.BindFunc(br, "increment", func(_ context.Context, req incReq) (incResp, error) {
+					delta := req.Delta
+					if delta == 0 {
+						delta = 1
+					}
+					next := counter.Add(delta)
+					statusState.Set(fmt.Sprintf("Counter updated to %d", next))
+					return incResp{Value: next}, nil
+				})
+				bridge.OnEvent(br, "telemetry", func(_ context.Context, ev telemetryEvent) {
+					statusState.Set(fmt.Sprintf("JS event: %s", ev.Action))
+				})
+			},
 		})
 		if err != nil {
 			statusState.Set("WebView unavailable: " + err.Error())
 			log.Printf("webview init: %v", err)
 			return
 		}
-
-		br := v.Bridge()
-		bridge.BindFunc(br, "greet", func(_ context.Context, req greetReq) (greetResp, error) {
-			name := req.Name
-			if name == "" {
-				name = "World"
-			}
-			statusState.Set("Handled greet(" + name + ")")
-			return greetResp{
-				Message: "Hello, " + name + " from Go!",
-				Engine:  info.Engine,
-			}, nil
-		})
-		bridge.BindFunc(br, "increment", func(_ context.Context, req incReq) (incResp, error) {
-			delta := req.Delta
-			if delta == 0 {
-				delta = 1
-			}
-			next := counter.Add(delta)
-			statusState.Set(fmt.Sprintf("Counter updated to %d", next))
-			return incResp{Value: next}, nil
-		})
-		bridge.OnEvent(br, "telemetry", func(_ context.Context, ev telemetryEvent) {
-			statusState.Set(fmt.Sprintf("JS event: %s", ev.Action))
-		})
 
 		win.OnClosed(func() { _ = v.Close() })
 		wvState.Set(v)

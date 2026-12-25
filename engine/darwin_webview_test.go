@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"ekesti.dev/etch"
@@ -988,4 +989,303 @@ func TestDarwinCreateCloseStressAndWindowClose(t *testing.T) {
 	waitUntil(t, 3*time.Second, "WebView closed on host window destroy", func() bool {
 		return beWin.IsClosed() && winClosedCount.Load() == 1
 	})
+}
+
+func TestDarwinFileServerRedirectAndCSP(t *testing.T) {
+	host := newDarwinTestHost(t, 360, 240, true)
+
+	// http.FileServer(http.FS(...)) issues a 301 Moved Permanently ("./") for
+	// /index.html. Verify WKURLSchemeHandler follows it in-process to 200 OK
+	// and preserves protocol.WithCSP headers without breaking same-origin JS.
+	memFS := fstest.MapFS{
+		"index.html": {Data: []byte(`<!doctype html>
+<html>
+<head><title>FileServer Redirect OK</title></head>
+<body>
+  <div id="status">init</div>
+  <script src="app://localhost/app.js"></script>
+</body>
+</html>`)},
+		"app.js": {Data: []byte(`document.getElementById("status").textContent = "loaded-via-csp";`)},
+	}
+
+	loadCh := make(chan protocol.LoadEvent, 16)
+	wv, err := view.New(host.win, view.Options{
+		Options: protocol.Options{
+			URL:            "app://localhost/index.html",
+			Ephemeral:      true,
+			TrustedOrigins: []string{"app://localhost"},
+			Schemes: []protocol.SchemeHandler{
+				{
+					Scheme:  "app",
+					Handler: protocol.WithCSP(protocol.DefaultAppCSP, http.FileServer(http.FS(memFS))),
+				},
+			},
+		},
+		Callbacks: protocol.Callbacks{
+			OnLoadChanged: func(ev protocol.LoadEvent) { loadCh <- ev },
+		},
+	})
+	if err != nil {
+		t.Fatalf("view.New: %v", err)
+	}
+	defer wv.Close()
+	host.mount(wv.NativeView())
+
+	waitForLoadFinished(t, loadCh)
+	waitUntil(t, 3*time.Second, "FileServer index.html title", func() bool {
+		return wv.Title() == "FileServer Redirect OK"
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Same-origin external script ran cleanly under DefaultAppCSP.
+	statusJSON, err := wv.EvalResult(ctx, `document.getElementById("status").textContent`)
+	if err != nil || statusJSON != `"loaded-via-csp"` {
+		t.Fatalf("status = (%q, %v), want \"loaded-via-csp\"", statusJSON, err)
+	}
+
+	// Verify fetch("app://localhost/index.html") sees 200 OK and DefaultAppCSP header.
+	fetchJSON, err := wv.EvalResult(ctx, `fetch("app://localhost/index.html").then(r => ({status: r.status, csp: r.headers.get("content-security-policy") || ""}))`)
+	if err != nil {
+		t.Fatalf("fetch index.html: %v", err)
+	}
+	var fetchResp struct {
+		Status int    `json:"status"`
+		CSP    string `json:"csp"`
+	}
+	if err := json.Unmarshal([]byte(fetchJSON), &fetchResp); err != nil {
+		t.Fatalf("unmarshal fetchResp %q: %v", fetchJSON, err)
+	}
+	if fetchResp.Status != http.StatusOK {
+		t.Fatalf("fetch /index.html status = %d, want 200", fetchResp.Status)
+	}
+	if !strings.Contains(fetchResp.CSP, "script-src 'self'") {
+		t.Fatalf("fetch /index.html CSP = %q, want DefaultAppCSP", fetchResp.CSP)
+	}
+}
+
+func TestDarwinInitBridgeZeroRace(t *testing.T) {
+	host := newDarwinTestHost(t, 360, 240, true)
+
+	// External script immediately invokes a Go RPC on document parse with ZERO
+	// delay — InitBridge must register handlers before initial navigation starts.
+	memFS := fstest.MapFS{
+		"index.html": {Data: []byte(`<!doctype html>
+<html>
+<head><title>Zero Race</title></head>
+<body>
+  <div id="handshake">pending</div>
+  <script src="app://localhost/boot.js"></script>
+</body>
+</html>`)},
+		"boot.js": {Data: []byte(`
+window.__etchWebView.invoke("boot", { seq: 7 }).then(function(res) {
+  document.getElementById("handshake").textContent = res.token;
+}).catch(function(err) {
+  document.getElementById("handshake").textContent = "ERR:" + err.message;
+});
+`)},
+	}
+
+	for iter := range 3 {
+		booted := make(chan int, 1)
+		loadCh := make(chan protocol.LoadEvent, 16)
+
+		wv, err := view.New(host.win, view.Options{
+			Options: protocol.Options{
+				URL:            "app://localhost/index.html",
+				Ephemeral:      true,
+				TrustedOrigins: []string{"app://localhost"},
+				Schemes: []protocol.SchemeHandler{
+					{
+						Scheme:  "app",
+						Handler: protocol.WithCSP(protocol.DefaultAppCSP, http.FileServer(http.FS(memFS))),
+					},
+				},
+			},
+			Callbacks: protocol.Callbacks{
+				OnLoadChanged: func(ev protocol.LoadEvent) { loadCh <- ev },
+			},
+			InitBridge: func(br *bridge.Bridge) {
+				bridge.BindFunc(br, "boot", func(_ context.Context, req struct {
+					Seq int `json:"seq"`
+				}) (map[string]string, error) {
+					select {
+					case booted <- req.Seq:
+					default:
+					}
+					return map[string]string{"token": fmt.Sprintf("ready-%d-%d", iter, req.Seq)}, nil
+				})
+			},
+		})
+		if err != nil {
+			t.Fatalf("iter %d view.New: %v", iter, err)
+		}
+		host.mount(wv.NativeView())
+		waitForLoadFinished(t, loadCh)
+
+		select {
+		case seq := <-booted:
+			if seq != 7 {
+				_ = wv.Close()
+				t.Fatalf("iter %d boot seq = %d, want 7", iter, seq)
+			}
+		case <-time.After(5 * time.Second):
+			_ = wv.Close()
+			t.Fatalf("iter %d timed out waiting for zero-race startup RPC", iter)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		want := fmt.Sprintf(`"ready-%d-7"`, iter)
+		waitUntil(t, 3*time.Second, "JS received zero-race RPC response", func() bool {
+			got, err := wv.EvalResult(ctx, `document.getElementById("handshake").textContent`)
+			return err == nil && got == want
+		})
+		cancel()
+		_ = wv.Close()
+	}
+}
+
+func TestDarwinProcessFailedResilience(t *testing.T) {
+	host := newDarwinTestHost(t, 320, 220, true)
+
+	loadCh := make(chan protocol.LoadEvent, 16)
+	failCh := make(chan protocol.ProcessFailedEvent, 4)
+
+	be, err := engine.New(host.win, protocol.Options{
+		HTML:      `<!doctype html><html><head><title>Crash Recovery</title></head><body>alive</body></html>`,
+		Ephemeral: true,
+	}, protocol.Callbacks{
+		OnLoadChanged: func(ev protocol.LoadEvent) { loadCh <- ev },
+		OnProcessFailed: func(ev protocol.ProcessFailedEvent) {
+			failCh <- ev
+		},
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	defer be.Close()
+	host.mount(be.NativeView())
+	waitForLoadFinished(t, loadCh)
+
+	// Start an in-flight never-resolving EvalResult before killing WebContent.
+	evalDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := be.EvalResult(ctx, `new Promise(() => {})`)
+		evalDone <- err
+	}()
+	time.Sleep(40 * time.Millisecond)
+
+	killedReal, err := engine.DarwinTerminateWebContentForTest(be)
+	if err != nil {
+		t.Fatalf("DarwinTerminateWebContentForTest: %v", err)
+	}
+
+	select {
+	case ev := <-failCh:
+		if ev.Kind != protocol.ProcessFailureCrashed || !ev.Recoverable {
+			t.Fatalf("OnProcessFailed = %+v, want Kind=crashed Recoverable=true", ev)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for OnProcessFailed")
+	}
+
+	if killedReal {
+		// In-flight EvalResult must fail promptly instead of hanging when WebContent terminates.
+		select {
+		case err := <-evalDone:
+			if err == nil {
+				t.Fatal("in-flight EvalResult unexpectedly succeeded after process termination")
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatal("in-flight EvalResult hung after WebContent termination")
+		}
+	}
+
+	// Reload recovers cleanly into a working WebContent process!
+	if err := be.LoadHTML(`<!doctype html><html><head><title>Recovered</title></head><body>ok</body></html>`, ""); err != nil {
+		t.Fatalf("LoadHTML recovery: %v", err)
+	}
+	waitForLoadFinished(t, loadCh)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	got, err := be.EvalResult(ctx, `document.title`)
+	if err != nil || got != `"Recovered"` {
+		t.Fatalf("EvalResult after recovery = (%q, %v), want \"Recovered\"", got, err)
+	}
+}
+
+func TestDarwinBackgroundColorAndCapturePNGEdgeCases(t *testing.T) {
+	host := newDarwinTestHost(t, 240, 180, true)
+
+	loadCh := make(chan protocol.LoadEvent, 16)
+	be, err := engine.New(host.win, protocol.Options{
+		HTML:            `<!doctype html><body style="margin:0;width:100vw;height:100vh;background:#22aa66"></body>`,
+		BackgroundColor: "rgba(16, 32, 64, 0.5)",
+		Ephemeral:       true,
+	}, protocol.Callbacks{
+		OnLoadChanged: func(ev protocol.LoadEvent) { loadCh <- ev },
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	defer be.Close()
+
+	// 1. Unmounted (0x0 bounds) CapturePNG returns an explicit error instead of hanging/panicking.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := be.CapturePNG(ctx); err == nil {
+		t.Fatal("CapturePNG on unmounted 0x0 view succeeded, want error")
+	}
+
+	// 2. Canceled context fails immediately.
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if _, err := be.CapturePNG(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("CapturePNG(canceled) = %v, want context.Canceled", err)
+	}
+
+	// 3. Mount and verify SetBackgroundColor transitions (translucent, transparent, light-dark, reset).
+	host.mount(be.NativeView())
+	host.waitReady(t)
+	waitForLoadFinished(t, loadCh)
+	waitUntil(t, 3*time.Second, "non-zero bounds", func() bool {
+		w, err := be.EvalResult(ctx, `window.innerWidth > 0 && window.innerHeight > 0`)
+		return err == nil && w == "true"
+	})
+
+	for _, col := range []string{"transparent", "#00000000", "rgba(255, 0, 128, 0.4)", "light-dark(#f8fafc, #0f172a)", ""} {
+		if err := be.SetBackgroundColor(col); err != nil {
+			t.Fatalf("SetBackgroundColor(%q): %v", col, err)
+		}
+	}
+
+	// 4. Main-thread CapturePNG must succeed without deadlocking NSRunLoop!
+	var mainPNG []byte
+	var mainErr error
+	etch.RunOnMain(func() {
+		mainPNG, mainErr = be.CapturePNG(ctx)
+	})
+	if mainErr != nil || len(mainPNG) == 0 {
+		t.Fatalf("main-thread CapturePNG = (len=%d, err=%v)", len(mainPNG), mainErr)
+	}
+	if _, err := png.Decode(bytes.NewReader(mainPNG)); err != nil {
+		t.Fatalf("main-thread CapturePNG invalid PNG: %v", err)
+	}
+
+	// 5. CapturePNG & SetBackgroundColor after Close return ErrClosed.
+	if err := be.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := be.CapturePNG(ctx); !errors.Is(err, protocol.ErrClosed) {
+		t.Fatalf("CapturePNG after Close = %v, want ErrClosed", err)
+	}
+	if err := be.SetBackgroundColor("#112233"); !errors.Is(err, protocol.ErrClosed) {
+		t.Fatalf("SetBackgroundColor after Close = %v, want ErrClosed", err)
+	}
 }

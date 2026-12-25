@@ -713,3 +713,150 @@ func BenchmarkTextureFrameInPlacePixels(b *testing.B) {
 		be.pushFrame(engine.PixelTextureFrame(64, 64, 0, gpu.TexFormatRGBA8Premul, pixels, 1, nil))
 	}
 }
+
+type compositionCall struct {
+	text     string
+	caret    int
+	selStart int
+	selEnd   int
+}
+
+type mockCompositionBackend struct {
+	*mockTextureBackend
+	compMu       sync.Mutex
+	compositions []compositionCall
+	clearCount   int
+}
+
+func newMockCompositionBackend() *mockCompositionBackend {
+	return &mockCompositionBackend{mockTextureBackend: newMockTextureBackend()}
+}
+
+func (m *mockCompositionBackend) OnComposition(text string, caret, selStart, selEnd int) {
+	m.compMu.Lock()
+	m.compositions = append(m.compositions, compositionCall{
+		text:     text,
+		caret:    caret,
+		selStart: selStart,
+		selEnd:   selEnd,
+	})
+	m.compMu.Unlock()
+}
+
+func (m *mockCompositionBackend) ClearComposition() {
+	m.compMu.Lock()
+	m.clearCount++
+	m.compMu.Unlock()
+}
+
+var _ engine.CompositionBackend = (*mockCompositionBackend)(nil)
+
+func TestRenderCompositionBackendIME(t *testing.T) {
+	t.Parallel()
+
+	be := newMockCompositionBackend()
+	wv := view.NewWithBackend(be, nil)
+	defer wv.Close()
+
+	var wvRef ui.Ref
+	var mounted ui.State[bool]
+	mounted.Set(true)
+
+	tv, err := uitest.NewTestRoot(func(c *ui.Ctx) {
+		ui.Box(c).Fill().Body(func() {
+			if mounted.Get(c) {
+				view.Render(c, wv).Ref(&wvRef).Fill()
+			}
+		})
+	}, uitest.TestRootOpts{Width: 240, Height: 160, Scale: 1, Backend: uitest.BackendNoop})
+	if err != nil {
+		t.Fatalf("NewTestRoot: %v", err)
+	}
+	defer tv.Close()
+
+	tv.StepFrame(0)
+	wvRef.Focus()
+	tv.StepFrame(16 * time.Millisecond)
+
+	// 1. Preedit with multi-byte + surrogate-pair runes: UTF-16 <-> rune offsets stay exact.
+	tv.SendEvent(uitest.Event{
+		Kind:                uitest.TextComposition,
+		Text:                "😀にほん",
+		CompositionSelStart: 1,
+		CompositionSelEnd:   3,
+		Caret:               3,
+	})
+	tv.StepFrame(16 * time.Millisecond)
+
+	// 2. Commit while composing -> OnTextInput receives committed string cleanly once.
+	tv.SendEvent(uitest.Event{
+		Kind: uitest.TextInput,
+		Text: "😀日本",
+	})
+	tv.StepFrame(16 * time.Millisecond)
+
+	// 3. Plain text input without active composition -> delivered once (no double delivery!).
+	tv.SendEvent(uitest.Event{
+		Kind: uitest.TextInput,
+		Text: "ok",
+	})
+	tv.StepFrame(16 * time.Millisecond)
+
+	// 4. Preedit followed by Cancel -> ClearComposition called once, no commit.
+	tv.SendEvent(uitest.Event{
+		Kind:  uitest.TextComposition,
+		Text:  "nihao",
+		Caret: 5,
+	})
+	tv.SendEvent(uitest.Event{
+		Kind:     uitest.TextComposition,
+		Canceled: true,
+	})
+	tv.StepFrame(16 * time.Millisecond)
+
+	// 5. Preedit followed by Blur -> stranded marked text clears via ClearComposition.
+	tv.SendEvent(uitest.Event{
+		Kind:  uitest.TextComposition,
+		Text:  "blurme",
+		Caret: 6,
+	})
+	tv.Root().Blur()
+	tv.StepFrame(16 * time.Millisecond)
+
+	// 6. Re-focus, start composition, then unmount -> Dispose clears active composition.
+	wvRef.Focus()
+	tv.StepFrame(16 * time.Millisecond)
+	tv.SendEvent(uitest.Event{
+		Kind:  uitest.TextComposition,
+		Text:  "unmount",
+		Caret: 7,
+	})
+	mounted.Set(false)
+	tv.StepFrame(16 * time.Millisecond)
+
+	be.compMu.Lock()
+	comps := append([]compositionCall(nil), be.compositions...)
+	clears := be.clearCount
+	be.compMu.Unlock()
+
+	be.mu.Lock()
+	texts := append([]string(nil), be.textInputs...)
+	be.mu.Unlock()
+
+	if len(comps) != 4 {
+		t.Fatalf("OnComposition calls = %+v (len %d), want 4", comps, len(comps))
+	}
+	if comps[0] != (compositionCall{text: "😀にほん", caret: 3, selStart: 1, selEnd: 3}) {
+		t.Fatalf("comp[0] = %+v, want {text:😀にほん caret:3 selStart:1 selEnd:3}", comps[0])
+	}
+	if comps[1] != (compositionCall{text: "nihao", caret: 5, selStart: 5, selEnd: 5}) {
+		t.Fatalf("comp[1] = %+v, want {text:nihao caret:5 selStart:5 selEnd:5}", comps[1])
+	}
+	if len(texts) != 2 || texts[0] != "😀日本" || texts[1] != "ok" {
+		t.Fatalf("textInputs = %v, want [😀日本 ok]", texts)
+	}
+	if clears < 3 {
+		t.Fatalf("ClearComposition count = %d, want >= 3 (cancel + blur + unmount)", clears)
+	}
+	tv.AssertNoDevWarnings(t)
+}
