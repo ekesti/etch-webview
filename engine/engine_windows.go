@@ -3,19 +3,9 @@
 package engine
 
 import (
-	"fmt"
-
 	"ekesti.dev/etch"
-	"ekesti.dev/etch/native/windows"
 
 	"ekesti.dev/etch-webview/protocol"
-)
-
-// Compile-time anchors ensuring the Windows DirectComposition visual and input
-// delegate bridges stay reachable from the WebView2 backend.
-var (
-	_ = windows.EmbeddedViewHandles
-	_ = windows.SetEmbeddedViewDelegate
 )
 
 func probePlatform() protocol.RuntimeInfo {
@@ -31,9 +21,6 @@ func probePlatform() protocol.RuntimeInfo {
 	return info
 }
 
-func newPlatform(win *etch.Window, _ protocol.Options, _ protocol.Callbacks) (Backend, error) {
-	if !win.SupportsEmbeddedViews() {
-		return nil, protocol.ErrUnsupported
-	}
-	return nil, fmt.Errorf("%w: windows WebView2 backend not yet implemented", protocol.ErrUnsupported)
+func newPlatform(win *etch.Window, opts protocol.Options, cb protocol.Callbacks) (Backend, error) {
+	return newWindowsBackend(win, opts, cb)
 }
