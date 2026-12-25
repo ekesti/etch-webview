@@ -3,8 +3,10 @@
 // WebView library for Etch.
 //
 // Packages:
-//   - protocol: platform-agnostic WebView options, events, scheme handlers, and backend contracts.
+//   - protocol: platform-agnostic WebView options, callbacks, CSS color parsing,
+//     RFC 6454 origin matching, custom URI scheme serving, and the Page contract.
 //   - bridge: secret-authenticated bidirectional JS <-> Go RPC and event bridge.
 //   - engine: OS-specific system WebView engines (WKWebView, WebView2, WPE WebKit).
-//   - view: Etch UI component mounting native views or external textures with fallback slots.
+//   - view: Etch UI WebView component mounting native views or external textures
+//     with input forwarding and fallback slots.
 package etchwebview

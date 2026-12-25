@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Etch App Bridge Demo</title>
+  <link rel="stylesheet" href="app://localhost/style.css">
+</head>
+<body>
+  <main class="shell">
+    <header class="hero">
+      <span class="badge">app://localhost · embed.FS · Zero TCP Port</span>
+      <h1>Etch ↔ WebView Typed Bridge</h1>
+      <p class="subtitle">
+        Served in-process over a secure custom URI scheme with transparent surface compositing
+        and secret-authenticated bidirectional Go ↔ JS RPC.
+      </p>
+    </header>
+
+    <section class="grid">
+      <article class="card">
+        <h2>JS → Go Typed RPC</h2>
+        <p>Invoke <code>bridge.BindFunc</code> handlers in Go and await structured JSON responses.</p>
+        <div class="actions">
+          <button id="btn-greet">Greet Go</button>
+          <button id="btn-inc" class="primary">Increment Counter</button>
+          <button id="btn-emit">Emit JS → Go Event</button>
+        </div>
+        <div class="stat">
+          <span>Go Counter:</span>
+          <strong id="counter-val">0</strong>
+        </div>
+      </article>
+
+      <article class="card">
+        <h2>Go → JS Events &amp; Calls</h2>
+        <p>
+          Try the Etch toolbar buttons above (<strong>Ping JS</strong>, <strong>Emit Theme</strong>,
+          or <strong>Open Popover</strong> to see an Etch Portal composite cleanly over this WebView).
+        </p>
+        <div class="stat">
+          <span>Current Accent:</span>
+          <strong id="accent-val">#38bdf8</strong>
+        </div>
+        <div class="stat">
+          <span>Go Pings Received:</span>
+          <strong id="ping-val">0</strong>
+        </div>
+      </article>
+    </section>
+
+    <section class="card log-card">
+      <h2>Live Bridge Log</h2>
+      <pre id="log">Waiting for bridge activity…</pre>
+    </section>
+  </main>
+
+  <script src="app://localhost/app.js"></script>
+</body>
+</html>
