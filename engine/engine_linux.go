@@ -19,14 +19,27 @@ var (
 )
 
 func probePlatform() protocol.RuntimeInfo {
+	lib, err := loadWPE()
+	if err != nil {
+		return protocol.RuntimeInfo{
+			Engine:      "WPEWebKit",
+			Available:   false,
+			InlineMode:  "external-texture",
+			InstallHint: "Install WPE WebKit 2.50+ (libWPEWebKit-2.0.so.1) or set ETCH_WPE_LIB_DIR to a user prefix containing libWPEWebKit-2.0.so.1",
+		}
+	}
+	mode := "external-texture"
+	if !linux.SupportsDMABuf() {
+		mode = "external-texture (cpu-fallback)"
+	}
 	return protocol.RuntimeInfo{
-		Engine:      "WPEWebKit",
-		Available:   false,
-		InlineMode:  "external-texture",
-		InstallHint: "Install WPE WebKit (libWPEWebKit-2.0) for inline Wayland DMA-BUF rendering",
+		Engine:     "WPEWebKit",
+		Version:    lib.version,
+		Available:  true,
+		InlineMode: mode,
 	}
 }
 
 func newPlatform(_ *etch.Window, _ protocol.Options, _ protocol.Callbacks) (Backend, error) {
-	return nil, fmt.Errorf("%w: linux WPE WebKit backend not yet implemented", protocol.ErrRuntimeUnavailable)
+	return nil, fmt.Errorf("%w: linux WPE WebKit backend construction in progress", protocol.ErrRuntimeUnavailable)
 }
