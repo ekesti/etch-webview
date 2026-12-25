@@ -43,7 +43,15 @@ type textureMountState struct {
 	imgW      int
 	imgH      int
 	imgFmt    gpu.TextureFormat
-	packBuf   []byte
+
+	// Serialization state for ingestFrame: at most one caller drains frames and
+	// touches packBuf at a time without holding mu across backend/GPU callbacks.
+	// Re-entrant onFrame() calls (e.g. triggered synchronously from OnRelease)
+	// set ingestAgain and return immediately with zero risk of deadlock.
+	ingesting    bool
+	ingestAgain  bool
+	ingestNotify bool
+	packBuf      []byte // owned exclusively by the active ingesting goroutine
 
 	lastW     float64
 	lastH     float64
@@ -125,7 +133,6 @@ func (st *textureMountState) Dispose() {
 	st.imgHandle = gpu.ImageHandle{}
 	st.imgW, st.imgH, st.imgFmt = 0, 0, 0
 	st.activeKind = engine.TextureFrameNone
-	st.packBuf = nil
 	st.mu.Unlock()
 
 	if oldTB != nil {
@@ -150,30 +157,77 @@ func (st *textureMountState) onFrame() {
 	st.ingestFrame(true)
 }
 
+// ingestFrame drains pending frames strictly in order without ever holding
+// st.mu across tb.ConsumeFrame, ui.Resources GPU calls, or frame.Release /
+// OnRelease callbacks. Re-entrant calls coalesce via ingestAgain.
 func (st *textureMountState) ingestFrame(notify bool) {
 	st.mu.Lock()
 	if st.disposed || st.tb == nil {
 		st.mu.Unlock()
 		return
 	}
+	if st.ingesting {
+		st.ingestAgain = true
+		if notify {
+			st.ingestNotify = true
+		}
+		st.mu.Unlock()
+		return
+	}
+	st.ingesting = true
+	curNotify := notify
+	st.mu.Unlock()
+
+	defer func() {
+		st.mu.Lock()
+		st.ingesting = false
+		st.ingestAgain = false
+		st.ingestNotify = false
+		st.mu.Unlock()
+	}()
+
+	for {
+		st.ingestOne(curNotify)
+
+		st.mu.Lock()
+		if !st.ingestAgain || st.disposed || st.tb == nil {
+			st.ingesting = false
+			st.ingestAgain = false
+			st.ingestNotify = false
+			st.mu.Unlock()
+			return
+		}
+		st.ingestAgain = false
+		curNotify = curNotify || st.ingestNotify
+		st.ingestNotify = false
+		st.mu.Unlock()
+	}
+}
+
+func (st *textureMountState) ingestOne(notify bool) {
+	st.mu.Lock()
+	if st.disposed || st.tb == nil {
+		st.mu.Unlock()
+		return
+	}
 	tb := st.tb
+	res := st.res
+	prevKind := st.activeKind
+	prevTex := st.texHandle
+	prevImg := st.imgHandle
+	prevImgW, prevImgH, prevImgFmt := st.imgW, st.imgH, st.imgFmt
 	st.mu.Unlock()
 
 	frame, ok := tb.ConsumeFrame()
 	if !ok {
 		return
 	}
-
-	var needsScopeRebuild bool
-	var cur input.Cursor
-
-	st.mu.Lock()
-	if st.disposed || st.tb != tb || st.res == nil {
-		st.mu.Unlock()
+	if res == nil {
 		frame.Release()
 		return
 	}
-	res := st.res
+
+	var needsScopeRebuild bool
 
 	switch frame.Kind {
 	case engine.TextureFrameExternal:
@@ -181,22 +235,50 @@ func (st *textureMountState) ingestFrame(notify bool) {
 		if desc.OnRelease == nil && frame.OnRelease != nil {
 			desc.OnRelease = frame.OnRelease
 		}
+
 		var (
 			nextHandle gpu.TextureHandle
 			err        error
 		)
-		if !st.texHandle.Valid() {
+		if !prevTex.Valid() {
 			nextHandle, err = res.RegisterTexture(desc)
 		} else {
-			nextHandle, err = res.UpdateTexture(st.texHandle, desc)
+			nextHandle, err = res.UpdateTexture(prevTex, desc)
 			if err != nil {
-				// UpdateTexture already invoked desc.OnRelease on error; reset stale handle.
-				st.texHandle = gpu.TextureHandle{}
+				// UpdateTexture invoked desc.OnRelease on error, while prevTex
+				// remains registered until explicitly deleted. Clear st.texHandle
+				// first so Dispose/bind never double-deletes prevTex.
+				var toDelete gpu.TextureHandle
+				st.mu.Lock()
+				if st.texHandle == prevTex && st.res == res {
+					st.texHandle = gpu.TextureHandle{}
+					if st.activeKind == engine.TextureFrameExternal {
+						st.activeKind = engine.TextureFrameNone
+					}
+					toDelete = prevTex
+				}
+				st.mu.Unlock()
+				if toDelete.Valid() {
+					res.DeleteTexture(toDelete)
+					if notify {
+						st.frameGen.Update(func(n uint64) uint64 { return n + 1 })
+					}
+				}
+				return
 			}
 		}
-		if err == nil && nextHandle.Valid() {
+		if err != nil || !nextHandle.Valid() {
+			return
+		}
+
+		var staleImg gpu.ImageHandle
+		var dropNew bool
+		st.mu.Lock()
+		if st.disposed || st.tb != tb || st.res != res {
+			dropNew = true
+		} else {
 			if st.imgHandle.Valid() {
-				res.DeleteImage(st.imgHandle)
+				staleImg = st.imgHandle
 				st.imgHandle = gpu.ImageHandle{}
 				st.imgW, st.imgH, st.imgFmt = 0, 0, 0
 			}
@@ -204,24 +286,32 @@ func (st *textureMountState) ingestFrame(notify bool) {
 			st.activeKind = engine.TextureFrameExternal
 			needsScopeRebuild = true
 		}
+		st.mu.Unlock()
+
+		if dropNew {
+			res.DeleteTexture(nextHandle)
+			return
+		}
+		if staleImg.Valid() {
+			res.DeleteImage(staleImg)
+		}
 
 	case engine.TextureFramePixels:
-		packed, okPack := st.packPixelsLocked(frame)
+		packed, okPack := st.packPixels(frame)
 		if !okPack {
-			st.mu.Unlock()
 			frame.Release()
 			return
 		}
+
 		// Zero-rebuild fast path: update existing GPU image bytes in place when
 		// dimensions and pixel format match! Etch's UpdateImageBytes wakes the
 		// owning surface directly with 0 UI rebuilds.
-		if st.activeKind == engine.TextureFramePixels &&
-			st.imgHandle.Valid() &&
-			st.imgW == frame.Width &&
-			st.imgH == frame.Height &&
-			st.imgFmt == frame.Format {
-			err := res.UpdateImageBytes(st.imgHandle, frame.Width, frame.Height, packed, frame.Format)
-			st.mu.Unlock()
+		if prevKind == engine.TextureFramePixels &&
+			prevImg.Valid() &&
+			prevImgW == frame.Width &&
+			prevImgH == frame.Height &&
+			prevImgFmt == frame.Format {
+			err := res.UpdateImageBytes(prevImg, frame.Width, frame.Height, packed, frame.Format)
 			frame.Release()
 			if err == nil {
 				if notify {
@@ -229,25 +319,44 @@ func (st *textureMountState) ingestFrame(notify bool) {
 				}
 				return
 			}
-			// Handle invalidated externally; fall through on next frame.
+			var toDelete gpu.ImageHandle
 			st.mu.Lock()
-			if st.imgHandle.Valid() {
-				res.DeleteImage(st.imgHandle)
+			if st.imgHandle == prevImg && st.res == res {
 				st.imgHandle = gpu.ImageHandle{}
+				st.imgW, st.imgH, st.imgFmt = 0, 0, 0
+				if st.activeKind == engine.TextureFramePixels {
+					st.activeKind = engine.TextureFrameNone
+				}
+				toDelete = prevImg
 			}
-			st.imgW, st.imgH, st.imgFmt = 0, 0, 0
 			st.mu.Unlock()
+			if toDelete.Valid() {
+				res.DeleteImage(toDelete)
+				if notify {
+					st.frameGen.Update(func(n uint64) uint64 { return n + 1 })
+				}
+			}
 			return
 		}
 
-		// Allocate new image handle (first frame, resize, or mode switch).
 		newH, err := res.UploadImageBytes(frame.Width, frame.Height, packed, frame.Format)
-		if err == nil && newH.Valid() {
+		frame.Release()
+		if err != nil || !newH.Valid() {
+			return
+		}
+
+		var staleImg gpu.ImageHandle
+		var staleTex gpu.TextureHandle
+		var dropNew bool
+		st.mu.Lock()
+		if st.disposed || st.tb != tb || st.res != res {
+			dropNew = true
+		} else {
 			if st.imgHandle.Valid() {
-				res.DeleteImage(st.imgHandle)
+				staleImg = st.imgHandle
 			}
 			if st.texHandle.Valid() {
-				res.DeleteTexture(st.texHandle)
+				staleTex = st.texHandle
 				st.texHandle = gpu.TextureHandle{}
 			}
 			st.imgHandle = newH
@@ -258,25 +367,20 @@ func (st *textureMountState) ingestFrame(notify bool) {
 			needsScopeRebuild = true
 		}
 		st.mu.Unlock()
-		frame.Release()
-		if notify {
-			cur = tb.Cursor()
-			if needsScopeRebuild {
-				st.frameGen.Update(func(n uint64) uint64 { return n + 1 })
-			}
-			st.cursor.Set(cur)
+
+		if dropNew {
+			res.DeleteImage(newH)
+			return
 		}
-		return
+		releaseResources(res, staleTex, staleImg)
 
 	default:
-		st.mu.Unlock()
 		frame.Release()
 		return
 	}
 
-	st.mu.Unlock()
 	if notify {
-		cur = tb.Cursor()
+		cur := tb.Cursor()
 		if needsScopeRebuild {
 			st.frameGen.Update(func(n uint64) uint64 { return n + 1 })
 		}
@@ -284,7 +388,7 @@ func (st *textureMountState) ingestFrame(notify bool) {
 	}
 }
 
-func (st *textureMountState) packPixelsLocked(frame engine.TextureFrame) ([]byte, bool) {
+func (st *textureMountState) packPixels(frame engine.TextureFrame) ([]byte, bool) {
 	if frame.Width <= 0 || frame.Height <= 0 {
 		return nil, false
 	}

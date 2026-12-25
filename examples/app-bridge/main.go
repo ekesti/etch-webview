@@ -276,6 +276,7 @@ func main() {
 			statusState.Set(fmt.Sprintf("JS event: %s", ev.Action))
 		})
 
+		win.OnClosed(func() { _ = v.Close() })
 		wvState.Set(v)
 	})
 

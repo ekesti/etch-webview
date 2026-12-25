@@ -161,6 +161,7 @@ func main() {
 			log.Printf("webview init: %v", err)
 			return
 		}
+		win.OnClosed(func() { _ = v.Close() })
 		wvState.Set(v)
 	})
 

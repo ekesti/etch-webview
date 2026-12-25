@@ -26,19 +26,37 @@ type Options struct {
 // bridge. All methods are safe to call from any goroutine. WebView implements
 // io.Closer so ui.Use disposes it automatically when its owning scope unmounts.
 type WebView struct {
-	mu      sync.RWMutex
-	backend engine.Backend
-	bridge  *bridge.Bridge
-	ctx     context.Context
-	cancel  context.CancelFunc
-	closed  bool
+	mu           sync.RWMutex
+	backend      engine.Backend
+	bridge       *bridge.Bridge
+	ctx          context.Context
+	cancel       context.CancelFunc
+	offWinClosed func()
+	closed       bool
 }
 
 // New creates a WebView bound to win using the current platform's system engine.
 func New(win *etch.Window, opts Options) (*WebView, error) {
-	return newWebView(opts, func(po protocol.Options, cb protocol.Callbacks) (engine.Backend, error) {
+	wv, err := newWebView(opts, func(po protocol.Options, cb protocol.Callbacks) (engine.Backend, error) {
 		return engine.New(win, po, cb)
 	})
+	if err != nil {
+		return nil, err
+	}
+	if win != nil {
+		off := win.OnClosed(func() { _ = wv.Close() })
+		wv.mu.Lock()
+		if wv.closed {
+			wv.mu.Unlock()
+			if off != nil {
+				off()
+			}
+		} else {
+			wv.offWinClosed = off
+			wv.mu.Unlock()
+		}
+	}
+	return wv, nil
 }
 
 // NewHeadless creates a windowless offscreen WebView on platforms that support
@@ -227,9 +245,14 @@ func (w *WebView) markBackendClosed() {
 	w.closed = true
 	cancel := w.cancel
 	br := w.bridge
+	offWin := w.offWinClosed
+	w.offWinClosed = nil
 	w.backend = nil
 	w.mu.Unlock()
 
+	if offWin != nil {
+		offWin()
+	}
 	if cancel != nil {
 		cancel()
 	}
@@ -477,10 +500,14 @@ func (w *WebView) Close() error {
 		return nil
 	}
 	w.closed = true
-	be, br, cancel := w.backend, w.bridge, w.cancel
+	be, br, cancel, offWin := w.backend, w.bridge, w.cancel, w.offWinClosed
+	w.offWinClosed = nil
 	w.backend = nil
 	w.mu.Unlock()
 
+	if offWin != nil {
+		offWin()
+	}
 	if cancel != nil {
 		cancel()
 	}

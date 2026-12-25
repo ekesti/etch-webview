@@ -612,6 +612,85 @@ func (h *closeHook) Close() error {
 	return nil
 }
 
+func TestRenderTextureBackendReentrantReleaseAndErrorCleanup(t *testing.T) {
+	t.Parallel()
+
+	be := newMockTextureBackend()
+	wv := view.NewWithBackend(be, nil)
+	defer wv.Close()
+
+	var tick ui.State[int]
+	tv, err := uitest.NewTestRoot(func(c *ui.Ctx) {
+		_ = tick.Get(c)
+		view.Render(c, wv).Fill()
+	}, uitest.TestRootOpts{Width: 64, Height: 64, Scale: 1, Backend: uitest.BackendSoftware})
+	if err != nil {
+		t.Fatalf("NewTestRoot: %v", err)
+	}
+	defer tv.Close()
+
+	// 1. Register valid red frame 1.
+	var frame1Released, frame2Released, frame3Released atomic.Int32
+	be.pushFrame(engine.ExternalTextureFrame(gpu.ExternalTextureDesc{
+		Kind:      gpu.ExternalHandleSoftwareBuffer,
+		Width:     8,
+		Height:    8,
+		Format:    gpu.TexFormatRGBA8Premul,
+		CPUPixels: solidRGBA(8, 8, 255, 0, 0, 255),
+		CPUStride: 8 * 4,
+		OnRelease: func() { frame1Released.Add(1) },
+	}, 1))
+	tv.StepFrame(0)
+
+	// 2. Push an invalid UpdateTexture descriptor (0x0 dimensions):
+	//    - UpdateTexture fails and synchronously calls frame2.OnRelease().
+	//    - Inside frame2.OnRelease(), re-entrantly push valid blue frame 3!
+	//      This verifies zero deadlock and ordered draining via ingestAgain.
+	//    - Meanwhile, failed UpdateTexture deletes prevTex (frame 1) so Etch's
+	//      3-frame retire ring releases frame 1 without leaking until Close().
+	be.pushFrame(engine.ExternalTextureFrame(gpu.ExternalTextureDesc{
+		Kind:   gpu.ExternalHandleSoftwareBuffer,
+		Width:  0,
+		Height: 0,
+		Format: gpu.TexFormatRGBA8Premul,
+		OnRelease: func() {
+			if frame2Released.Add(1) == 1 {
+				be.pushFrame(engine.ExternalTextureFrame(gpu.ExternalTextureDesc{
+					Kind:      gpu.ExternalHandleSoftwareBuffer,
+					Width:     8,
+					Height:    8,
+					Format:    gpu.TexFormatRGBA8Premul,
+					CPUPixels: solidRGBA(8, 8, 0, 0, 255, 255),
+					CPUStride: 8 * 4,
+					OnRelease: func() { frame3Released.Add(1) },
+				}, 1))
+			}
+		},
+	}, 1))
+
+	// Advance 4 rendered frames to flush Etch's 3-frame GPU retire ring.
+	for i := range 4 {
+		tick.Set(i + 1)
+		tv.StepFrame(16 * time.Millisecond)
+	}
+
+	if frame2Released.Load() != 1 {
+		t.Fatalf("frame2Released = %d, want 1", frame2Released.Load())
+	}
+	if frame1Released.Load() != 1 {
+		t.Fatalf("frame1Released = %d, want 1 (prev handle leaked on UpdateTexture error)", frame1Released.Load())
+	}
+
+	// Verify re-entrant frame 3 (blue) was drained and rendered!
+	w, h, rgba := tv.Harness().Readback()
+	off := ((h/2)*w + (w / 2)) * 4
+	if rgba[off+0] > 15 || rgba[off+1] > 15 || rgba[off+2] < 240 {
+		t.Fatalf("expected re-entrant blue frame 3, got rgba=%v", rgba[off:off+4])
+	}
+
+	tv.AssertNoDevWarnings(t)
+}
+
 func BenchmarkTextureFrameInPlacePixels(b *testing.B) {
 	be := newMockTextureBackend()
 	wv := view.NewWithBackend(be, nil)
