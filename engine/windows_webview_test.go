@@ -33,6 +33,7 @@ func TestMain(m *testing.M) {
 	etch.App.WhenReady(func() {
 		go func() {
 			exitCode = m.Run()
+			etch.RunOnMain(releaseWV2EnvCacheMain)
 			etch.App.Quit()
 		}()
 	})
@@ -97,6 +98,28 @@ func newTestWindow(t *testing.T, show bool) (*etch.Window, *ui.State[*etch.Nativ
 	return win, nvState
 }
 
+// wv2TestDataDir creates an isolated WebView2 user-data directory and releases
+// cached environments + retries removal on cleanup so msedgewebview2.exe's
+// async file-handle close on Windows does not fail the test.
+func wv2TestDataDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "etch-wv2-test-*")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() {
+		etch.RunOnMain(releaseWV2EnvCacheMain)
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			if err := os.RemoveAll(dir); err == nil || time.Now().After(deadline) {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	})
+	return dir
+}
+
 func waitSignal(t *testing.T, ch <-chan string, timeout time.Duration, desc string) string {
 	t.Helper()
 	select {
@@ -136,7 +159,7 @@ func TestWindowsWebView2LiveSuite(t *testing.T) {
 		var sawStarted, sawCommitted atomic.Bool
 
 		be, err := New(win, protocol.Options{
-			DataDir:         t.TempDir(),
+			DataDir:         wv2TestDataDir(t),
 			BackgroundColor: "#102030",
 			HTML:            `<!doctype html><html><head><title>Hello Etch</title><style>html,body{margin:0;padding:0;width:100%;height:100%;background:#00ff00;}</style></head><body></body></html>`,
 		}, protocol.Callbacks{
@@ -380,7 +403,7 @@ window.__etchWebView.on("ping", function(payload) {
 		var blockedSeen bool
 
 		be, err = New(win, protocol.Options{
-			DataDir:           t.TempDir(),
+			DataDir:           wv2TestDataDir(t),
 			URL:               "app://localhost/index.html",
 			ScrollToContainer: true,
 			UserScripts: []protocol.UserScript{
@@ -622,7 +645,7 @@ window.__etchWebView.on("ping", function(payload) {
 		early, err := New(win, protocol.Options{
 			Ephemeral:   true,
 			Transparent: true,
-			DataDir:     t.TempDir(),
+			DataDir:     wv2TestDataDir(t),
 		}, protocol.Callbacks{
 			OnClosed: func() {
 				select {
@@ -661,7 +684,7 @@ window.__etchWebView.on("ping", function(payload) {
 		}
 
 		// Create/close lifecycle loop proving zero leaked COM handlers.
-		sharedDir := t.TempDir()
+		sharedDir := wv2TestDataDir(t)
 		baseline := activeCOMHandlerCount()
 		for i := range 3 {
 			loaded := make(chan string, 4)

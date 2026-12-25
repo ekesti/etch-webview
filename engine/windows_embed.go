@@ -3,8 +3,6 @@
 package engine
 
 import (
-	"unsafe"
-
 	etchwin "ekesti.dev/etch/native/windows"
 	"ekesti.dev/etch/sys/input"
 )
@@ -50,16 +48,6 @@ const (
 	mapvkVKToChar = 2
 )
 
-// COREWEBVIEW2_PHYSICAL_KEY_STATUS layout from WebView2.h.
-type wv2PhysicalKeyStatus struct {
-	RepeatCount   uint32
-	ScanCode      uint32
-	IsExtendedKey int32
-	IsMenuKeyDown int32
-	WasKeyDown    int32
-	IsKeyReleased int32
-}
-
 // windowsEmbedDelegate bridges Etch's DirectComposition EmbeddedViewDelegate
 // callbacks to a WebView2 ICoreWebView2CompositionController. All methods run
 // on the Windows UI main thread.
@@ -87,7 +75,7 @@ func (d *windowsEmbedDelegate) OnVisualChanged(device, visual uintptr) {
 	b.dcompDevice = device
 	b.visual = visual
 	if b.comp != 0 {
-		comCall(b.comp, compPutRootVisualTarget, visual)
+		wv2CompPutRootVisualTarget(b.comp, visual)
 	}
 }
 
@@ -105,10 +93,10 @@ func (d *windowsEmbedDelegate) OnMouse(msg uint32, keys uint16, data uint32, loc
 		return false
 	}
 	if msg == wmMouseLeave {
-		comCall(b.comp, compSendMouseInput, wmMouseLeave, 0, 0, 0)
+		wv2CompSendMouseInput(b.comp, wmMouseLeave, 0, 0, winPoint{})
 		return true
 	}
-	comCall(b.comp, compSendMouseInput, uintptr(msg), uintptr(keys), uintptr(data), packWinPoint(localX, localY))
+	wv2CompSendMouseInput(b.comp, msg, uint32(keys), data, winPoint{X: localX, Y: localY})
 	return true
 }
 
@@ -128,7 +116,7 @@ func (d *windowsEmbedDelegate) Focus() {
 	}
 	b.wantFocus = true
 	if b.controller != 0 {
-		comCall(b.controller, ctlMoveFocus, moveFocusProgrammatic)
+		wv2CtlMoveFocus(b.controller, moveFocusProgrammatic)
 	}
 }
 
@@ -137,11 +125,11 @@ func (d *windowsEmbedDelegate) TabInto(back bool) {
 	if b == nil || b.closed.Load() || b.controller == 0 {
 		return
 	}
-	reason := uintptr(moveFocusNext)
+	reason := int32(moveFocusNext)
 	if back {
 		reason = moveFocusPrevious
 	}
-	comCall(b.controller, ctlMoveFocus, reason)
+	wv2CtlMoveFocus(b.controller, reason)
 }
 
 func (d *windowsEmbedDelegate) IsFocused() bool {
@@ -157,7 +145,7 @@ func (d *windowsEmbedDelegate) DragEnter(dataObj uintptr, keys uint32, localX, l
 	if b == nil || b.closed.Load() || b.comp3 == 0 || effect == nil {
 		return false
 	}
-	hr := comCall(b.comp3, comp3DragEnter, dataObj, uintptr(keys), packWinPoint(localX, localY), uintptr(unsafe.Pointer(effect)))
+	hr := wv2Comp3DragEnter(b.comp3, dataObj, keys, winPoint{X: localX, Y: localY}, effect)
 	return !hrFailed(hr)
 }
 
@@ -166,7 +154,7 @@ func (d *windowsEmbedDelegate) DragOver(keys uint32, localX, localY int32, effec
 	if b == nil || b.closed.Load() || b.comp3 == 0 || effect == nil {
 		return false
 	}
-	hr := comCall(b.comp3, comp3DragOver, uintptr(keys), packWinPoint(localX, localY), uintptr(unsafe.Pointer(effect)))
+	hr := wv2Comp3DragOver(b.comp3, keys, winPoint{X: localX, Y: localY}, effect)
 	return !hrFailed(hr)
 }
 
@@ -175,7 +163,7 @@ func (d *windowsEmbedDelegate) DragLeave() {
 	if b == nil || b.closed.Load() || b.comp3 == 0 {
 		return
 	}
-	comCall(b.comp3, comp3DragLeave)
+	wv2Comp3DragLeave(b.comp3)
 }
 
 func (d *windowsEmbedDelegate) Drop(dataObj uintptr, keys uint32, localX, localY int32, effect *uint32) bool {
@@ -183,12 +171,8 @@ func (d *windowsEmbedDelegate) Drop(dataObj uintptr, keys uint32, localX, localY
 	if b == nil || b.closed.Load() || b.comp3 == 0 || effect == nil {
 		return false
 	}
-	hr := comCall(b.comp3, comp3Drop, dataObj, uintptr(keys), packWinPoint(localX, localY), uintptr(unsafe.Pointer(effect)))
+	hr := wv2Comp3Drop(b.comp3, dataObj, keys, winPoint{X: localX, Y: localY}, effect)
 	return !hrFailed(hr)
-}
-
-func packWinPoint(x, y int32) uintptr {
-	return uintptr(uint32(x)) | uintptr(uint32(y))<<32
 }
 
 func isWV2MouseMessage(msg uint32) bool {
@@ -217,14 +201,14 @@ func (b *windowsBackend) handleAcceleratorKey(_, args uintptr) {
 		return
 	}
 	var kind int32
-	if hrFailed(comCall(args, accelGetKeyEventKind, uintptr(unsafe.Pointer(&kind)))) {
+	if hrFailed(wv2AccelGetKeyEventKind(args, &kind)) {
 		return
 	}
 	if kind != keyEventKindKeyDown && kind != keyEventKindSystemKeyDown {
 		return
 	}
 	var vk uint32
-	if hrFailed(comCall(args, accelGetVirtualKey, uintptr(unsafe.Pointer(&vk)))) {
+	if hrFailed(wv2AccelGetVirtualKey(args, &vk)) {
 		return
 	}
 	if isModifierVK(uintptr(vk)) || vk == 0x09 { // Tab handled via MoveFocusRequested
@@ -239,7 +223,7 @@ func (b *windowsBackend) handleAcceleratorKey(_, args uintptr) {
 		return
 	}
 	var status wv2PhysicalKeyStatus
-	comCall(args, accelGetPhysicalKeyStatus, uintptr(unsafe.Pointer(&status)))
+	wv2AccelGetPhysicalKeyStatus(args, &status)
 	code := winScanToKeyCode(status.ScanCode, status.IsExtendedKey != 0)
 	repeat := status.WasKeyDown != 0
 
@@ -280,8 +264,7 @@ func isModifierVK(vk uintptr) bool {
 }
 
 func winKeyDown(vk uintptr) bool {
-	r, _, _ := procGetKeyState.Call(vk)
-	return int16(r) < 0
+	return winGetKeyState(int32(vk)) < 0
 }
 
 func currentWinModifiers() input.Modifiers {
@@ -361,7 +344,7 @@ func winVKToKey(vk uintptr) input.Key {
 	case 0xA7:
 		return input.KeyForward
 	case 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF, 0xE2:
-		if ch, _, _ := procMapVirtualKeyW.Call(vk, mapvkVKToChar); ch != 0 && ch&0x80000000 == 0 {
+		if ch := winMapVirtualKeyW(uint32(vk), mapvkVKToChar); ch != 0 && ch&0x80000000 == 0 {
 			if k := input.KeyForRune(rune(ch & 0xFFFF)); k != input.KeyUnknown {
 				return k
 			}

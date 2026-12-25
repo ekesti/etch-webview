@@ -1,5 +1,7 @@
 //go:build windows && (amd64 || arm64)
 
+//go:generate go run ekesti.dev/c0/cmd/c0 -prefix c0_windows -targets windows/amd64,windows/arm64
+
 package engine
 
 import (
@@ -13,8 +15,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"structs"
 	"sync"
-	"syscall"
 	"unicode/utf16"
 	"unsafe"
 
@@ -52,157 +54,8 @@ const (
 	hrInvalidStat = 0x8007139F // HRESULT_FROM_WIN32(ERROR_INVALID_STATE)
 )
 
-// WebView2 COM interface vtable indices verified against Microsoft WebView2.h
-// (SDK 1.0.2903.40).
+// WebView2 enum constants (Microsoft WebView2.h, SDK 1.0.2903.40).
 const (
-	// IUnknown
-	unkQueryInterface = 0
-	unkAddRef         = 1
-	unkRelease        = 2
-
-	// ISequentialStream / IStream
-	streamRead = 3
-	streamSeek = 5
-
-	// ICoreWebView2Environment / Environment3 / Environment10
-	envCreateController                         = 3
-	envCreateWebResourceResponse                = 4
-	env3CreateCompositionController             = 9
-	env10CreateControllerOptions                = 20
-	env10CreateControllerWithOptions            = 21
-	env10CreateCompositionControllerWithOptions = 22
-
-	// ICoreWebView2ControllerOptions
-	ctlOptsPutProfileName            = 4
-	ctlOptsPutIsInPrivateModeEnabled = 6
-
-	// ICoreWebView2Controller / Controller2
-	ctlPutIsVisible               = 4
-	ctlPutBounds                  = 6
-	ctlGetZoomFactor              = 7
-	ctlPutZoomFactor              = 8
-	ctlAddZoomFactorChanged       = 9
-	ctlMoveFocus                  = 12
-	ctlAddMoveFocusRequested      = 13
-	ctlAddGotFocus                = 15
-	ctlAddLostFocus               = 17
-	ctlAddAcceleratorKeyPressed   = 19
-	ctlClose                      = 24
-	ctlGetCoreWebView2            = 25
-	ctl2PutDefaultBackgroundColor = 27
-
-	// ICoreWebView2CompositionController / CompositionController3
-	compPutRootVisualTarget = 4
-	compSendMouseInput      = 5
-	compGetCursor           = 7
-	compAddCursorChanged    = 9
-	comp3DragEnter          = 12
-	comp3DragLeave          = 13
-	comp3DragOver           = 14
-	comp3Drop               = 15
-
-	// ICoreWebView2
-	wvGetSettings                            = 3
-	wvGetSource                              = 4
-	wvNavigate                               = 5
-	wvNavigateToString                       = 6
-	wvAddNavigationStarting                  = 7
-	wvAddContentLoading                      = 9
-	wvAddSourceChanged                       = 11
-	wvAddHistoryChanged                      = 13
-	wvAddNavigationCompleted                 = 15
-	wvAddFrameNavigationStarting             = 17
-	wvAddProcessFailed                       = 25
-	wvAddScriptToExecuteOnDocumentCreated    = 27
-	wvRemoveScriptToExecuteOnDocumentCreated = 28
-	wvExecuteScript                          = 29
-	wvCapturePreview                         = 30
-	wvReload                                 = 31
-	wvAddWebMessageReceived                  = 34
-	wvCallDevToolsProtocolMethod             = 36
-	wvGetCanGoBack                           = 38
-	wvGetCanGoForward                        = 39
-	wvGoBack                                 = 40
-	wvGoForward                              = 41
-	wvStop                                   = 43
-	wvAddNewWindowRequested                  = 44
-	wvAddDocumentTitleChanged                = 46
-	wvGetDocumentTitle                       = 48
-	wvOpenDevToolsWindow                     = 51
-	wvAddWebResourceRequested                = 55
-	wvAddWebResourceRequestedFilter          = 57
-
-	// ICoreWebView2_8
-	wv8AddIsMutedChanged = 81
-	wv8GetIsMuted        = 83
-	wv8PutIsMuted        = 84
-
-	// ICoreWebView2_13
-	wv13GetProfile = 105
-
-	// ICoreWebView2_22
-	wv22AddWebResourceRequestedFilterWithRequestSourceKinds = 123
-
-	// ICoreWebView2Profile2
-	profile2ClearBrowsingDataAll = 12
-
-	// ICoreWebView2Settings / Settings2 / Settings3
-	setPutIsScriptEnabled                   = 4
-	setPutIsWebMessageEnabled               = 6
-	setPutAreDefaultScriptDialogsEnabled    = 8
-	setPutIsStatusBarEnabled                = 10
-	setPutAreDevToolsEnabled                = 12
-	setPutAreDefaultContextMenusEnabled     = 14
-	set2PutUserAgent                        = 22
-	set3PutAreBrowserAcceleratorKeysEnabled = 24
-
-	// Event args and helper interfaces
-	navStartingGetURI             = 3
-	navStartingGetIsUserInitiated = 4
-	navStartingPutCancel          = 8
-
-	navCompletedGetIsSuccess      = 3
-	navCompletedGetWebErrorStatus = 4
-
-	msgGetSource                = 3
-	msgGetWebMessageAsJson      = 4
-	msgTryGetWebMessageAsString = 5
-
-	newWinGetURI             = 3
-	newWinPutHandled         = 6
-	newWinGetIsUserInitiated = 8
-
-	procFailedGetKind = 3
-
-	resReqGetRequest         = 3
-	resReqPutResponse        = 5
-	resReqGetDeferral        = 6
-	resReqGetResourceContext = 7
-
-	reqGetURI     = 3
-	reqGetMethod  = 5
-	reqGetContent = 7
-	reqGetHeaders = 9
-
-	headersGetIterator      = 8
-	iterGetCurrentHeader    = 3
-	iterGetHasCurrentHeader = 4
-	iterMoveNext            = 5
-
-	respGetHeaders      = 5
-	respHdrAppendHeader = 3
-
-	deferralComplete = 3
-
-	moveFocusGetReason  = 3
-	moveFocusPutHandled = 5
-
-	accelGetKeyEventKind      = 3
-	accelGetVirtualKey        = 4
-	accelGetPhysicalKeyStatus = 6
-	accelPutHandled           = 8
-
-	// WebView2 enum constants
 	moveFocusProgrammatic = 0
 	moveFocusNext         = 1
 	moveFocusPrevious     = 2
@@ -222,13 +75,445 @@ const (
 	processFailedGPUExited      = 6
 )
 
+// Win32 / WebView2 ABI structs with HostLayout for c0 cross-arch lowering.
+
 // comGUIDType is the standard Win32 GUID layout.
 type comGUIDType struct {
+	_     structs.HostLayout
 	Data1 uint32
 	Data2 uint16
 	Data3 uint16
 	Data4 [8]byte
 }
+
+// winRect matches Win32 RECT (16 bytes: indirect pointer on Win64 AMD64,
+// two GP registers on Windows ARM64).
+type winRect struct {
+	_                        structs.HostLayout
+	Left, Top, Right, Bottom int32
+}
+
+// winPoint matches Win32 POINT (8 bytes).
+type winPoint struct {
+	_    structs.HostLayout
+	X, Y int32
+}
+
+// wv2Color matches COREWEBVIEW2_COLOR (4 bytes: BYTE A, R, G, B).
+type wv2Color struct {
+	_          structs.HostLayout
+	A, R, G, B uint8
+}
+
+// wv2PhysicalKeyStatus matches COREWEBVIEW2_PHYSICAL_KEY_STATUS from WebView2.h.
+type wv2PhysicalKeyStatus struct {
+	_             structs.HostLayout
+	RepeatCount   uint32
+	ScanCode      uint32
+	IsExtendedKey int32
+	IsMenuKeyDown int32
+	WasKeyDown    int32
+	IsKeyReleased int32
+}
+
+// winMSG matches 64-bit Win32 MSG.
+type winMSG struct {
+	_       structs.HostLayout
+	HWND    uintptr
+	Message uint32
+	_       uint32
+	WParam  uintptr
+	LParam  uintptr
+	Time    uint32
+	PtX     int32
+	PtY     int32
+	_       uint32
+}
+
+// Leaf Win32 DLL functions (guaranteed not to invoke Go callbacks).
+//
+//c0:c noreenter
+type win32LeafProcs interface {
+	//c0:fn procCoTaskMemAlloc.Addr()
+	winCoTaskMemAlloc(cb uintptr) uintptr
+	//c0:fn procCoTaskMemFree.Addr()
+	winCoTaskMemFree(pv uintptr)
+	//c0:fn procSHCreateMemStrm.Addr()
+	winSHCreateMemStream(pInit *byte, cbInit uint32) uintptr
+	//c0:fn procGetKeyState.Addr()
+	winGetKeyState(vKey int32) int16
+	//c0:fn procMapVirtualKeyW.Addr()
+	winMapVirtualKeyW(code, mapType uint32) uint32
+	//c0:fn procPostThreadMessageW.Addr()
+	winPostThreadMessageW(threadID, msg uint32, wParam, lParam uintptr) int32
+	//c0:fn procTranslateMessage.Addr()
+	winTranslateMessage(msg *winMSG) int32
+}
+
+// Reentrant Win32 and WebView2 DLL functions (may synchronously invoke WndProc
+// or Go COM callbacks).
+//
+//c0:c
+type win32ReentrantProcs interface {
+	//c0:fn procPeekMessageW.Addr()
+	winPeekMessageW(msg *winMSG, hwnd uintptr, msgFilterMin, msgFilterMax, removeMsg uint32) int32
+	//c0:fn procDispatchMessageW.Addr()
+	winDispatchMessageW(msg *winMSG) uintptr
+	//c0:fn procMsgWaitForMultipleObjectsEx.Addr()
+	winMsgWaitForMultipleObjectsEx(count uint32, handles uintptr, ms, wakeMask, flags uint32) uint32
+
+	// EmbeddedBrowserWebView.dll CreateWebViewEnvironmentWithOptionsInternal.
+	wv2CreateEnvWithOptionsInternal(fn uintptr, checkRunning bool, runtimeType int32, userDataFolder *uint16, options, handler uintptr) uintptr
+}
+
+// WebView2 & COM vtable calls generated by c0.
+// All COM calls use reenter (pooled HeapFrame) so Go COM objects (IUnknown),
+// WebView2 event callbacks, and STA message dispatch are always stack-move safe.
+// Vtable indices are verified against Microsoft WebView2.h (SDK 1.0.2903.40).
+//
+//c0:com
+type wv2COM interface {
+	// IUnknown
+	//c0:slot 0
+	comQI(self uintptr, riid *comGUIDType, out *uintptr) uintptr
+	//c0:slot 1
+	comIUnknownAddRef(self uintptr) uint32
+	//c0:slot 2
+	comIUnknownRelease(self uintptr) uint32
+
+	// ISequentialStream / IStream
+	//c0:slot 3
+	comStreamRead(self uintptr, pv *byte, cb uint32, pcbRead *uint32) uintptr
+	//c0:slot 5
+	comStreamSeek(self uintptr, dlibMove int64, dwOrigin uint32, plibNewPosition *uint64) uintptr
+
+	// ICoreWebView2Environment / Environment3 / Environment10
+	//c0:slot 4
+	wv2EnvCreateWebResourceResponse(self, content uintptr, statusCode int32, reasonPhrase, headers *uint16, response *uintptr) uintptr
+	//c0:slot 9
+	wv2Env3CreateCompositionController(self, parentWindow, handler uintptr) uintptr
+	//c0:slot 20
+	wv2Env10CreateControllerOptions(self uintptr, options *uintptr) uintptr
+	//c0:slot 22
+	wv2Env10CreateCompositionControllerWithOptions(self, parentWindow, options, handler uintptr) uintptr
+
+	// ICoreWebView2ControllerOptions
+	//c0:slot 4
+	wv2CtlOptsPutProfileName(self uintptr, value *uint16) uintptr
+	//c0:slot 6
+	wv2CtlOptsPutIsInPrivateModeEnabled(self uintptr, value int32) uintptr
+
+	// ICoreWebView2Controller / Controller2
+	//c0:slot 4
+	wv2CtlPutIsVisible(self uintptr, isVisible int32) uintptr
+	//c0:slot 6
+	wv2CtlPutBounds(self uintptr, bounds winRect) uintptr
+	//c0:slot 7
+	wv2CtlGetZoomFactor(self uintptr, zoomFactor *float64) uintptr
+	//c0:slot 8
+	wv2CtlPutZoomFactor(self uintptr, zoomFactor float64) uintptr
+	//c0:slot 9
+	wv2CtlAddZoomFactorChanged(self, eventHandler uintptr, token *int64) uintptr
+	//c0:slot 12
+	wv2CtlMoveFocus(self uintptr, reason int32) uintptr
+	//c0:slot 13
+	wv2CtlAddMoveFocusRequested(self, eventHandler uintptr, token *int64) uintptr
+	//c0:slot 15
+	wv2CtlAddGotFocus(self, eventHandler uintptr, token *int64) uintptr
+	//c0:slot 17
+	wv2CtlAddLostFocus(self, eventHandler uintptr, token *int64) uintptr
+	//c0:slot 19
+	wv2CtlAddAcceleratorKeyPressed(self, eventHandler uintptr, token *int64) uintptr
+	//c0:slot 24
+	wv2CtlClose(self uintptr) uintptr
+	//c0:slot 25
+	wv2CtlGetCoreWebView2(self uintptr, coreWebView2 *uintptr) uintptr
+	//c0:slot 27
+	wv2Ctl2PutDefaultBackgroundColor(self uintptr, backgroundColor wv2Color) uintptr
+
+	// ICoreWebView2CompositionController / CompositionController3
+	//c0:slot 4
+	wv2CompPutRootVisualTarget(self, target uintptr) uintptr
+	//c0:slot 5
+	wv2CompSendMouseInput(self uintptr, eventKind, virtualKeys, mouseData uint32, point winPoint) uintptr
+	//c0:slot 7
+	wv2CompGetCursor(self uintptr, cursor *uintptr) uintptr
+	//c0:slot 9
+	wv2CompAddCursorChanged(self, eventHandler uintptr, token *int64) uintptr
+	//c0:slot 12
+	wv2Comp3DragEnter(self, dataObject uintptr, keyState uint32, point winPoint, effect *uint32) uintptr
+	//c0:slot 13
+	wv2Comp3DragLeave(self uintptr) uintptr
+	//c0:slot 14
+	wv2Comp3DragOver(self uintptr, keyState uint32, point winPoint, effect *uint32) uintptr
+	//c0:slot 15
+	wv2Comp3Drop(self, dataObject uintptr, keyState uint32, point winPoint, effect *uint32) uintptr
+
+	// ICoreWebView2
+	//c0:slot 3
+	wv2GetSettings(self uintptr, settings *uintptr) uintptr
+	//c0:slot 4
+	wv2GetSource(self uintptr, uri *uintptr) uintptr
+	//c0:slot 5
+	wv2Navigate(self uintptr, uri *uint16) uintptr
+	//c0:slot 6
+	wv2NavigateToString(self uintptr, htmlContent *uint16) uintptr
+	//c0:slot 7
+	wv2AddNavigationStarting(self, eventHandler uintptr, token *int64) uintptr
+	//c0:slot 9
+	wv2AddContentLoading(self, eventHandler uintptr, token *int64) uintptr
+	//c0:slot 11
+	wv2AddSourceChanged(self, eventHandler uintptr, token *int64) uintptr
+	//c0:slot 13
+	wv2AddHistoryChanged(self, eventHandler uintptr, token *int64) uintptr
+	//c0:slot 15
+	wv2AddNavigationCompleted(self, eventHandler uintptr, token *int64) uintptr
+	//c0:slot 17
+	wv2AddFrameNavigationStarting(self, eventHandler uintptr, token *int64) uintptr
+	//c0:slot 25
+	wv2AddProcessFailed(self, eventHandler uintptr, token *int64) uintptr
+	//c0:slot 27
+	wv2AddScriptToExecuteOnDocumentCreated(self uintptr, javaScript *uint16, handler uintptr) uintptr
+	//c0:slot 28
+	wv2RemoveScriptToExecuteOnDocumentCreated(self uintptr, id *uint16) uintptr
+	//c0:slot 29
+	wv2ExecuteScript(self uintptr, javaScript *uint16, handler uintptr) uintptr
+	//c0:slot 30
+	wv2CapturePreview(self uintptr, imageFormat int32, imageStream, handler uintptr) uintptr
+	//c0:slot 31
+	wv2Reload(self uintptr) uintptr
+	//c0:slot 34
+	wv2AddWebMessageReceived(self, eventHandler uintptr, token *int64) uintptr
+	//c0:slot 36
+	wv2CallDevToolsProtocolMethod(self uintptr, methodName, parametersAsJson *uint16, handler uintptr) uintptr
+	//c0:slot 38
+	wv2GetCanGoBack(self uintptr, canGoBack *int32) uintptr
+	//c0:slot 39
+	wv2GetCanGoForward(self uintptr, canGoForward *int32) uintptr
+	//c0:slot 40
+	wv2GoBack(self uintptr) uintptr
+	//c0:slot 41
+	wv2GoForward(self uintptr) uintptr
+	//c0:slot 43
+	wv2Stop(self uintptr) uintptr
+	//c0:slot 44
+	wv2AddNewWindowRequested(self, eventHandler uintptr, token *int64) uintptr
+	//c0:slot 46
+	wv2AddDocumentTitleChanged(self, eventHandler uintptr, token *int64) uintptr
+	//c0:slot 48
+	wv2GetDocumentTitle(self uintptr, title *uintptr) uintptr
+	//c0:slot 51
+	wv2OpenDevToolsWindow(self uintptr) uintptr
+	//c0:slot 55
+	wv2AddWebResourceRequested(self, eventHandler uintptr, token *int64) uintptr
+	//c0:slot 57
+	wv2AddWebResourceRequestedFilter(self uintptr, uri *uint16, resourceContext int32) uintptr
+
+	// ICoreWebView2_8 / _13 / _22
+	//c0:slot 81
+	wv2_8AddIsMutedChanged(self, eventHandler uintptr, token *int64) uintptr
+	//c0:slot 83
+	wv2_8GetIsMuted(self uintptr, value *int32) uintptr
+	//c0:slot 84
+	wv2_8PutIsMuted(self uintptr, value int32) uintptr
+	//c0:slot 105
+	wv2_13GetProfile(self uintptr, value *uintptr) uintptr
+	//c0:slot 123
+	wv2_22AddWebResourceRequestedFilterWithRequestSourceKinds(self uintptr, uri *uint16, resourceContext, requestSourceKinds int32) uintptr
+
+	// ICoreWebView2Profile2
+	//c0:slot 12
+	wv2Profile2ClearBrowsingDataAll(self, handler uintptr) uintptr
+
+	// ICoreWebView2Settings / Settings2 / Settings3
+	//c0:slot 4
+	wv2SetPutIsScriptEnabled(self uintptr, value int32) uintptr
+	//c0:slot 6
+	wv2SetPutIsWebMessageEnabled(self uintptr, value int32) uintptr
+	//c0:slot 8
+	wv2SetPutAreDefaultScriptDialogsEnabled(self uintptr, value int32) uintptr
+	//c0:slot 10
+	wv2SetPutIsStatusBarEnabled(self uintptr, value int32) uintptr
+	//c0:slot 12
+	wv2SetPutAreDevToolsEnabled(self uintptr, value int32) uintptr
+	//c0:slot 14
+	wv2SetPutAreDefaultContextMenusEnabled(self uintptr, value int32) uintptr
+	//c0:slot 22
+	wv2Set2PutUserAgent(self uintptr, userAgent *uint16) uintptr
+	//c0:slot 24
+	wv2Set3PutAreBrowserAcceleratorKeysEnabled(self uintptr, value int32) uintptr
+
+	// ICoreWebView2NavigationStartingEventArgs
+	//c0:slot 3
+	wv2NavStartingGetURI(self uintptr, uri *uintptr) uintptr
+	//c0:slot 4
+	wv2NavStartingGetIsUserInitiated(self uintptr, isUserInitiated *int32) uintptr
+	//c0:slot 8
+	wv2NavStartingPutCancel(self uintptr, cancel int32) uintptr
+
+	// ICoreWebView2NavigationCompletedEventArgs
+	//c0:slot 3
+	wv2NavCompletedGetIsSuccess(self uintptr, isSuccess *int32) uintptr
+	//c0:slot 4
+	wv2NavCompletedGetWebErrorStatus(self uintptr, status *int32) uintptr
+
+	// ICoreWebView2WebMessageReceivedEventArgs
+	//c0:slot 3
+	wv2MsgGetSource(self uintptr, source *uintptr) uintptr
+	//c0:slot 4
+	wv2MsgGetWebMessageAsJson(self uintptr, json *uintptr) uintptr
+	//c0:slot 5
+	wv2MsgTryGetWebMessageAsString(self uintptr, str *uintptr) uintptr
+
+	// ICoreWebView2NewWindowRequestedEventArgs
+	//c0:slot 3
+	wv2NewWinGetURI(self uintptr, uri *uintptr) uintptr
+	//c0:slot 6
+	wv2NewWinPutHandled(self uintptr, handled int32) uintptr
+	//c0:slot 8
+	wv2NewWinGetIsUserInitiated(self uintptr, isUserInitiated *int32) uintptr
+
+	// ICoreWebView2ProcessFailedEventArgs
+	//c0:slot 3
+	wv2ProcFailedGetKind(self uintptr, kind *int32) uintptr
+
+	// ICoreWebView2WebResourceRequestedEventArgs
+	//c0:slot 3
+	wv2ResReqGetRequest(self uintptr, request *uintptr) uintptr
+	//c0:slot 5
+	wv2ResReqPutResponse(self, response uintptr) uintptr
+	//c0:slot 6
+	wv2ResReqGetDeferral(self uintptr, deferral *uintptr) uintptr
+	//c0:slot 7
+	wv2ResReqGetResourceContext(self uintptr, context *int32) uintptr
+
+	// ICoreWebView2WebResourceRequest
+	//c0:slot 3
+	wv2ReqGetURI(self uintptr, uri *uintptr) uintptr
+	//c0:slot 5
+	wv2ReqGetMethod(self uintptr, method *uintptr) uintptr
+	//c0:slot 7
+	wv2ReqGetContent(self uintptr, content *uintptr) uintptr
+	//c0:slot 9
+	wv2ReqGetHeaders(self uintptr, headers *uintptr) uintptr
+
+	// ICoreWebView2HttpRequestHeaders / Iterator
+	//c0:slot 8
+	wv2HeadersGetIterator(self uintptr, iterator *uintptr) uintptr
+	//c0:slot 3
+	wv2IterGetCurrentHeader(self uintptr, name, value *uintptr) uintptr
+	//c0:slot 4
+	wv2IterGetHasCurrentHeader(self uintptr, hasCurrent *int32) uintptr
+	//c0:slot 5
+	wv2IterMoveNext(self uintptr, hasNext *int32) uintptr
+
+	// ICoreWebView2WebResourceResponse / HttpResponseHeaders
+	//c0:slot 5
+	wv2RespGetHeaders(self uintptr, headers *uintptr) uintptr
+	//c0:slot 3
+	wv2RespHdrAppendHeader(self uintptr, name, value *uint16) uintptr
+
+	// ICoreWebView2Deferral
+	//c0:slot 3
+	wv2DeferralComplete(self uintptr) uintptr
+
+	// ICoreWebView2MoveFocusRequestedEventArgs
+	//c0:slot 3
+	wv2MoveFocusGetReason(self uintptr, reason *int32) uintptr
+	//c0:slot 5
+	wv2MoveFocusPutHandled(self uintptr, handled int32) uintptr
+
+	// ICoreWebView2AcceleratorKeyPressedEventArgs
+	//c0:slot 3
+	wv2AccelGetKeyEventKind(self uintptr, kind *int32) uintptr
+	//c0:slot 4
+	wv2AccelGetVirtualKey(self uintptr, vk *uint32) uintptr
+	//c0:slot 6
+	wv2AccelGetPhysicalKeyStatus(self uintptr, status *wv2PhysicalKeyStatus) uintptr
+}
+
+// COM vtable callback entry points generated by c0.
+
+//c0:callback conv=com target=comHandlerQIImpl
+type comHandlerQICB func(this, riid, out uintptr) uintptr
+
+//c0:callback conv=com target=comHandlerAddRefImpl
+type comHandlerAddRefCB func(this uintptr) uintptr
+
+//c0:callback conv=com target=comHandlerReleaseImpl
+type comHandlerReleaseCB func(this uintptr) uintptr
+
+//c0:callback conv=com target=comHandlerInvokeImpl
+type comHandlerInvokeCB func(this, a, b uintptr) uintptr
+
+//c0:callback conv=com target=schemeRegQIImpl
+type schemeRegQICB func(this, riid, out uintptr) uintptr
+
+//c0:callback conv=com target=schemeRegAddRefImpl
+type schemeRegAddRefCB func(this uintptr) uintptr
+
+//c0:callback conv=com target=schemeRegReleaseImpl
+type schemeRegReleaseCB func(this uintptr) uintptr
+
+//c0:callback conv=com target=schemeRegGetNameImpl
+type schemeRegGetNameCB func(this, out uintptr) uintptr
+
+//c0:callback conv=com target=schemeRegGetTreatAsSecureImpl
+type schemeRegGetTreatAsSecureCB func(this, out uintptr) uintptr
+
+//c0:callback conv=com target=schemeRegPutTreatAsSecureImpl
+type schemeRegPutTreatAsSecureCB func(this, val uintptr) uintptr
+
+//c0:callback conv=com target=schemeRegGetAllowedOriginsImpl
+type schemeRegGetAllowedOriginsCB func(this, countOut, originsOut uintptr) uintptr
+
+//c0:callback conv=com target=schemeRegGetHasAuthorityImpl
+type schemeRegGetHasAuthorityCB func(this, out uintptr) uintptr
+
+//c0:callback conv=com target=schemeRegPutHasAuthorityImpl
+type schemeRegPutHasAuthorityCB func(this, val uintptr) uintptr
+
+//c0:callback conv=com target=envOptsQIImpl
+type envOptsQICB func(this, riid, out uintptr) uintptr
+
+//c0:callback conv=com target=envOptsAddRefImpl
+type envOptsAddRefCB func(this uintptr) uintptr
+
+//c0:callback conv=com target=envOptsReleaseImpl
+type envOptsReleaseCB func(this uintptr) uintptr
+
+//c0:callback conv=com target=envOptsGetAdditionalArgsImpl
+type envOptsGetAdditionalArgsCB func(this, out uintptr) uintptr
+
+//c0:callback conv=com target=envOptsGetLanguageImpl
+type envOptsGetLanguageCB func(this, out uintptr) uintptr
+
+//c0:callback conv=com target=envOptsGetTargetVersionImpl
+type envOptsGetTargetVersionCB func(this, out uintptr) uintptr
+
+//c0:callback conv=com target=envOptsGetAllowSSOImpl
+type envOptsGetAllowSSOCB func(this, out uintptr) uintptr
+
+//c0:callback conv=com target=envOpts4QIImpl
+type envOpts4QICB func(this, riid, out uintptr) uintptr
+
+//c0:callback conv=com target=envOpts4AddRefImpl
+type envOpts4AddRefCB func(this uintptr) uintptr
+
+//c0:callback conv=com target=envOpts4ReleaseImpl
+type envOpts4ReleaseCB func(this uintptr) uintptr
+
+//c0:callback conv=com target=envOpts4GetCustomSchemesImpl
+type envOpts4GetCustomSchemesCB func(this, countOut, regsOut uintptr) uintptr
+
+//c0:callback conv=com target=comNoopOK2Impl
+type comNoopOK2CB func(this, val uintptr) uintptr
+
+//c0:callback conv=com target=comNoopOK3Impl
+type comNoopOK3CB func(this, a, b uintptr) uintptr
+
+func comNoopOK2Impl(this, val uintptr) uintptr  { return hrOK }
+func comNoopOK3Impl(this, a, b uintptr) uintptr { return hrOK }
 
 func parseCOMGUID(s string) comGUIDType {
 	hexStr := strings.ReplaceAll(s, "-", "")
@@ -284,30 +569,10 @@ var (
 	iidICoreWebView2Profile2                 = parseCOMGUID("fa740d4b-5eae-4344-a8ad-74be31925397")
 )
 
-type winRect struct {
-	Left, Top, Right, Bottom int32
-}
-
 // nativePtr converts a native COM/Win32 address stored in a uintptr back into
 // an unsafe.Pointer.
 func nativePtr(p uintptr) unsafe.Pointer {
 	return *(*unsafe.Pointer)(unsafe.Pointer(&p))
-}
-
-// comCall invokes method index i on COM interface obj.
-//
-//go:uintptrescapes
-func comCall(obj uintptr, i int, args ...uintptr) uintptr {
-	if obj == 0 {
-		return hrPointer
-	}
-	vtbl := *(*uintptr)(nativePtr(obj))
-	fn := *(*uintptr)(unsafe.Add(nativePtr(vtbl), i*int(unsafe.Sizeof(uintptr(0)))))
-	var a [16]uintptr
-	a[0] = obj
-	n := copy(a[1:], args)
-	r, _, _ := syscall.SyscallN(fn, a[:n+1]...)
-	return r
 }
 
 func hrFailed(hr uintptr) bool { return int32(uint32(hr)) < 0 }
@@ -316,7 +581,7 @@ func hrError(op string, hr uintptr) error {
 	return fmt.Errorf("etch-webview: %s failed (HRESULT %#08x)", op, uint32(hr))
 }
 
-func boolArg(b bool) uintptr {
+func boolArg(b bool) int32 {
 	if b {
 		return 1
 	}
@@ -325,13 +590,13 @@ func boolArg(b bool) uintptr {
 
 func comAddRef(obj uintptr) {
 	if obj != 0 {
-		comCall(obj, unkAddRef)
+		comIUnknownAddRef(obj)
 	}
 }
 
 func comRelease(obj uintptr) {
 	if obj != 0 {
-		comCall(obj, unkRelease)
+		comIUnknownRelease(obj)
 	}
 }
 
@@ -340,7 +605,7 @@ func comQueryInterface(obj uintptr, iid *comGUIDType) uintptr {
 		return 0
 	}
 	var out uintptr
-	if hrFailed(comCall(obj, unkQueryInterface, uintptr(unsafe.Pointer(iid)), uintptr(unsafe.Pointer(&out)))) {
+	if hrFailed(comQI(obj, iid, &out)) {
 		return 0
 	}
 	return out
@@ -370,7 +635,7 @@ func takeCoTaskWstr(p uintptr) string {
 		return ""
 	}
 	s := wstrFromPtr(p)
-	procCoTaskMemFree.Call(p)
+	winCoTaskMemFree(p)
 	return s
 }
 
@@ -379,7 +644,7 @@ func coTaskAllocWstr(s []uint16) uintptr {
 	if len(s) == 0 {
 		return 0
 	}
-	p, _, _ := procCoTaskMemAlloc.Call(uintptr(len(s) * 2))
+	p := winCoTaskMemAlloc(uintptr(len(s) * 2))
 	if p == 0 {
 		return 0
 	}
@@ -394,8 +659,7 @@ func newMemStream(data []byte) uintptr {
 	if len(data) > 0 {
 		p = &data[0]
 	}
-	s, _, _ := procSHCreateMemStrm.Call(uintptr(unsafe.Pointer(p)), uintptr(len(data)))
-	return s
+	return winSHCreateMemStream(p, uint32(len(data)))
 }
 
 func readAllStream(stream uintptr) []byte {
@@ -406,7 +670,7 @@ func readAllStream(stream uintptr) []byte {
 	buf := make([]byte, 64<<10)
 	for {
 		var n uint32
-		hr := comCall(stream, streamRead, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), uintptr(unsafe.Pointer(&n)))
+		hr := comStreamRead(stream, &buf[0], uint32(len(buf)), &n)
 		if n > 0 {
 			out = append(out, buf[:n]...)
 		}
@@ -421,7 +685,7 @@ func seekStreamStart(stream uintptr) error {
 		return errors.New("etch-webview: nil IStream")
 	}
 	// HRESULT Seek(LARGE_INTEGER dlibMove, DWORD dwOrigin=STREAM_SEEK_SET(0), ULARGE_INTEGER *plibNewPosition)
-	if hr := comCall(stream, streamSeek, 0, 0, 0); hrFailed(hr) {
+	if hr := comStreamSeek(stream, 0, 0, nil); hrFailed(hr) {
 		return hrError("IStream::Seek", hr)
 	}
 	return nil
@@ -447,37 +711,49 @@ var (
 	comHandlers    = map[uintptr]*comHandler{}
 )
 
+func comHandlerQIImpl(this, riid, out uintptr) uintptr {
+	if out == 0 {
+		return hrPointer
+	}
+	if riid == 0 {
+		*(*uintptr)(nativePtr(out)) = 0
+		return hrPointer
+	}
+	iid := *(*comGUIDType)(nativePtr(riid))
+	if iid == iidIMarshal || iid == iidIAgileObject || iid == iidINoMarshal {
+		*(*uintptr)(nativePtr(out)) = 0
+		return hrNoInterface
+	}
+	*(*uintptr)(nativePtr(out)) = this
+	comHandlerRef(this, 1)
+	return hrOK
+}
+
+func comHandlerAddRefImpl(this uintptr) uintptr {
+	return uintptr(comHandlerRef(this, 1))
+}
+
+func comHandlerReleaseImpl(this uintptr) uintptr {
+	return uintptr(comHandlerRef(this, -1))
+}
+
+func comHandlerInvokeImpl(this, a, b uintptr) uintptr {
+	comHandlersMu.Lock()
+	h := comHandlers[this]
+	comHandlersMu.Unlock()
+	if h != nil && h.fn != nil {
+		h.fn(a, b)
+	}
+	return hrOK
+}
+
 func initCOMHandlerVtbl() {
 	comHandlerOnce.Do(func() {
 		comHandlerVtbl = [4]uintptr{
-			syscall.NewCallback(func(this, riid, out uintptr) uintptr {
-				if out == 0 {
-					return hrPointer
-				}
-				iid := *(*comGUIDType)(nativePtr(riid))
-				if iid == iidIMarshal || iid == iidIAgileObject || iid == iidINoMarshal {
-					*(*uintptr)(nativePtr(out)) = 0
-					return hrNoInterface
-				}
-				*(*uintptr)(nativePtr(out)) = this
-				comHandlerRef(this, 1)
-				return hrOK
-			}),
-			syscall.NewCallback(func(this uintptr) uintptr {
-				return uintptr(comHandlerRef(this, 1))
-			}),
-			syscall.NewCallback(func(this uintptr) uintptr {
-				return uintptr(comHandlerRef(this, -1))
-			}),
-			syscall.NewCallback(func(this, a, b uintptr) uintptr {
-				comHandlersMu.Lock()
-				h := comHandlers[this]
-				comHandlersMu.Unlock()
-				if h != nil && h.fn != nil {
-					h.fn(a, b)
-				}
-				return hrOK
-			}),
+			comHandlerQICBAddr(),
+			comHandlerAddRefCBAddr(),
+			comHandlerReleaseCBAddr(),
+			comHandlerInvokeCBAddr(),
 		}
 	})
 }
@@ -561,125 +837,135 @@ var (
 	schemeRegLive = map[uintptr]*wv2CustomSchemeReg{}
 )
 
+func schemeRegQIImpl(this, riid, out uintptr) uintptr {
+	if out == 0 {
+		return hrPointer
+	}
+	if riid == 0 {
+		*(*uintptr)(nativePtr(out)) = 0
+		return hrPointer
+	}
+	iid := *(*comGUIDType)(nativePtr(riid))
+	if iid != iidIUnknown && iid != iidICoreWebView2CustomSchemeRegistration {
+		*(*uintptr)(nativePtr(out)) = 0
+		return hrNoInterface
+	}
+	*(*uintptr)(nativePtr(out)) = this
+	schemeRegRef(this, 1)
+	return hrOK
+}
+
+func schemeRegAddRefImpl(this uintptr) uintptr {
+	return uintptr(schemeRegRef(this, 1))
+}
+
+func schemeRegReleaseImpl(this uintptr) uintptr {
+	return uintptr(schemeRegRef(this, -1))
+}
+
+func schemeRegGetNameImpl(this, out uintptr) uintptr {
+	if out == 0 {
+		return hrPointer
+	}
+	r := schemeRegOf(this)
+	if r == nil {
+		*(*uintptr)(nativePtr(out)) = 0
+		return hrFail
+	}
+	*(*uintptr)(nativePtr(out)) = coTaskAllocWstr(r.scheme)
+	return hrOK
+}
+
+func schemeRegGetTreatAsSecureImpl(this, out uintptr) uintptr {
+	if out == 0 {
+		return hrPointer
+	}
+	r := schemeRegOf(this)
+	var v int32
+	if r != nil && r.treatAsSecure {
+		v = 1
+	}
+	*(*int32)(nativePtr(out)) = v
+	return hrOK
+}
+
+func schemeRegPutTreatAsSecureImpl(this, val uintptr) uintptr {
+	schemeRegMu.Lock()
+	if r := schemeRegLive[this]; r != nil {
+		r.treatAsSecure = val != 0
+	}
+	schemeRegMu.Unlock()
+	return hrOK
+}
+
+func schemeRegGetAllowedOriginsImpl(this, countOut, originsOut uintptr) uintptr {
+	if countOut == 0 || originsOut == 0 {
+		return hrPointer
+	}
+	r := schemeRegOf(this)
+	if r == nil || len(r.allowed) == 0 {
+		*(*uint32)(nativePtr(countOut)) = 0
+		*(*uintptr)(nativePtr(originsOut)) = 0
+		return hrOK
+	}
+	n := len(r.allowed)
+	arrBytes := uintptr(n) * unsafe.Sizeof(uintptr(0))
+	arrPtr := winCoTaskMemAlloc(arrBytes)
+	if arrPtr == 0 {
+		return hrOutOfMemory
+	}
+	arr := unsafe.Slice((*uintptr)(nativePtr(arrPtr)), n)
+	for i, orig := range r.allowed {
+		s := coTaskAllocWstr(orig)
+		if s == 0 {
+			for j := 0; j < i; j++ {
+				winCoTaskMemFree(arr[j])
+			}
+			winCoTaskMemFree(arrPtr)
+			return hrOutOfMemory
+		}
+		arr[i] = s
+	}
+	*(*uint32)(nativePtr(countOut)) = uint32(n)
+	*(*uintptr)(nativePtr(originsOut)) = arrPtr
+	return hrOK
+}
+
+func schemeRegGetHasAuthorityImpl(this, out uintptr) uintptr {
+	if out == 0 {
+		return hrPointer
+	}
+	r := schemeRegOf(this)
+	var v int32
+	if r != nil && r.hasAuthority {
+		v = 1
+	}
+	*(*int32)(nativePtr(out)) = v
+	return hrOK
+}
+
+func schemeRegPutHasAuthorityImpl(this, val uintptr) uintptr {
+	schemeRegMu.Lock()
+	if r := schemeRegLive[this]; r != nil {
+		r.hasAuthority = val != 0
+	}
+	schemeRegMu.Unlock()
+	return hrOK
+}
+
 func initSchemeRegVtbl() {
 	schemeRegOnce.Do(func() {
 		schemeRegVtbl = [10]uintptr{
-			// [0] QueryInterface
-			syscall.NewCallback(func(this, riid, out uintptr) uintptr {
-				if out == 0 {
-					return hrPointer
-				}
-				iid := *(*comGUIDType)(nativePtr(riid))
-				if iid != iidIUnknown && iid != iidICoreWebView2CustomSchemeRegistration {
-					*(*uintptr)(nativePtr(out)) = 0
-					return hrNoInterface
-				}
-				*(*uintptr)(nativePtr(out)) = this
-				schemeRegRef(this, 1)
-				return hrOK
-			}),
-			// [1] AddRef
-			syscall.NewCallback(func(this uintptr) uintptr {
-				return uintptr(schemeRegRef(this, 1))
-			}),
-			// [2] Release
-			syscall.NewCallback(func(this uintptr) uintptr {
-				return uintptr(schemeRegRef(this, -1))
-			}),
-			// [3] get_SchemeName(LPWSTR *schemeName)
-			syscall.NewCallback(func(this, out uintptr) uintptr {
-				if out == 0 {
-					return hrPointer
-				}
-				r := schemeRegOf(this)
-				if r == nil {
-					*(*uintptr)(nativePtr(out)) = 0
-					return hrFail
-				}
-				*(*uintptr)(nativePtr(out)) = coTaskAllocWstr(r.scheme)
-				return hrOK
-			}),
-			// [4] get_TreatAsSecure(BOOL *treatAsSecure)
-			syscall.NewCallback(func(this, out uintptr) uintptr {
-				if out == 0 {
-					return hrPointer
-				}
-				r := schemeRegOf(this)
-				var v int32
-				if r != nil && r.treatAsSecure {
-					v = 1
-				}
-				*(*int32)(nativePtr(out)) = v
-				return hrOK
-			}),
-			// [5] put_TreatAsSecure(BOOL value)
-			syscall.NewCallback(func(this, val uintptr) uintptr {
-				schemeRegMu.Lock()
-				if r := schemeRegLive[this]; r != nil {
-					r.treatAsSecure = val != 0
-				}
-				schemeRegMu.Unlock()
-				return hrOK
-			}),
-			// [6] GetAllowedOrigins(UINT32 *count, LPWSTR **origins)
-			syscall.NewCallback(func(this, countOut, originsOut uintptr) uintptr {
-				if countOut == 0 || originsOut == 0 {
-					return hrPointer
-				}
-				r := schemeRegOf(this)
-				if r == nil || len(r.allowed) == 0 {
-					*(*uint32)(nativePtr(countOut)) = 0
-					*(*uintptr)(nativePtr(originsOut)) = 0
-					return hrOK
-				}
-				n := len(r.allowed)
-				arrBytes := uintptr(n) * unsafe.Sizeof(uintptr(0))
-				arrPtr, _, _ := procCoTaskMemAlloc.Call(arrBytes)
-				if arrPtr == 0 {
-					return hrOutOfMemory
-				}
-				arr := unsafe.Slice((*uintptr)(nativePtr(arrPtr)), n)
-				for i, orig := range r.allowed {
-					s := coTaskAllocWstr(orig)
-					if s == 0 {
-						for j := 0; j < i; j++ {
-							procCoTaskMemFree.Call(arr[j])
-						}
-						procCoTaskMemFree.Call(arrPtr)
-						return hrOutOfMemory
-					}
-					arr[i] = s
-				}
-				*(*uint32)(nativePtr(countOut)) = uint32(n)
-				*(*uintptr)(nativePtr(originsOut)) = arrPtr
-				return hrOK
-			}),
-			// [7] SetAllowedOrigins(UINT32 count, LPCWSTR *origins)
-			syscall.NewCallback(func(this, count, origins uintptr) uintptr {
-				return hrOK
-			}),
-			// [8] get_HasAuthorityComponent(BOOL *hasAuthorityComponent)
-			syscall.NewCallback(func(this, out uintptr) uintptr {
-				if out == 0 {
-					return hrPointer
-				}
-				r := schemeRegOf(this)
-				var v int32
-				if r != nil && r.hasAuthority {
-					v = 1
-				}
-				*(*int32)(nativePtr(out)) = v
-				return hrOK
-			}),
-			// [9] put_HasAuthorityComponent(BOOL hasAuthorityComponent)
-			syscall.NewCallback(func(this, val uintptr) uintptr {
-				schemeRegMu.Lock()
-				if r := schemeRegLive[this]; r != nil {
-					r.hasAuthority = val != 0
-				}
-				schemeRegMu.Unlock()
-				return hrOK
-			}),
+			schemeRegQICBAddr(),
+			schemeRegAddRefCBAddr(),
+			schemeRegReleaseCBAddr(),
+			schemeRegGetNameCBAddr(),
+			schemeRegGetTreatAsSecureCBAddr(),
+			schemeRegPutTreatAsSecureCBAddr(),
+			schemeRegGetAllowedOriginsCBAddr(),
+			comNoopOK3CBAddr(), // [7] SetAllowedOrigins
+			schemeRegGetHasAuthorityCBAddr(),
+			schemeRegPutHasAuthorityCBAddr(),
 		}
 	})
 }
@@ -757,141 +1043,149 @@ var (
 	envOpts4Index = map[uintptr]*wv2EnvOptions{}
 )
 
+func envOptsQI(o *wv2EnvOptions, riid, out uintptr) uintptr {
+	if out == 0 {
+		return hrPointer
+	}
+	if riid == 0 {
+		*(*uintptr)(nativePtr(out)) = 0
+		return hrPointer
+	}
+	if o == nil {
+		*(*uintptr)(nativePtr(out)) = 0
+		return hrFail
+	}
+	iid := *(*comGUIDType)(nativePtr(riid))
+	switch iid {
+	case iidIUnknown, iidICoreWebView2EnvironmentOptions:
+		*(*uintptr)(nativePtr(out)) = uintptr(unsafe.Pointer(o))
+		envOptsRef(o, 1)
+		return hrOK
+	case iidICoreWebView2EnvironmentOptions4:
+		if len(o.schemes) == 0 {
+			*(*uintptr)(nativePtr(out)) = 0
+			return hrNoInterface
+		}
+		*(*uintptr)(nativePtr(out)) = uintptr(unsafe.Pointer(&o.opts4))
+		envOptsRef(o, 1)
+		return hrOK
+	default:
+		*(*uintptr)(nativePtr(out)) = 0
+		return hrNoInterface
+	}
+}
+
+func envOptsQIImpl(this, riid, out uintptr) uintptr {
+	return envOptsQI(envOptsOf(this), riid, out)
+}
+
+func envOptsAddRefImpl(this uintptr) uintptr {
+	return uintptr(envOptsRef(envOptsOf(this), 1))
+}
+
+func envOptsReleaseImpl(this uintptr) uintptr {
+	return uintptr(envOptsRef(envOptsOf(this), -1))
+}
+
+func envOptsGetAdditionalArgsImpl(this, out uintptr) uintptr {
+	if out == 0 {
+		return hrPointer
+	}
+	o := envOptsOf(this)
+	if o == nil || len(o.args) == 0 {
+		*(*uintptr)(nativePtr(out)) = 0
+		return hrOK
+	}
+	*(*uintptr)(nativePtr(out)) = coTaskAllocWstr(o.args)
+	return hrOK
+}
+
+func envOptsGetLanguageImpl(this, out uintptr) uintptr {
+	if out == 0 {
+		return hrPointer
+	}
+	*(*uintptr)(nativePtr(out)) = 0
+	return hrOK
+}
+
+func envOptsGetTargetVersionImpl(this, out uintptr) uintptr {
+	if out == 0 {
+		return hrPointer
+	}
+	*(*uintptr)(nativePtr(out)) = coTaskAllocWstr(wv2TargetVersion)
+	return hrOK
+}
+
+func envOptsGetAllowSSOImpl(this, out uintptr) uintptr {
+	if out == 0 {
+		return hrPointer
+	}
+	*(*int32)(nativePtr(out)) = 0
+	return hrOK
+}
+
+func envOpts4QIImpl(this, riid, out uintptr) uintptr {
+	return envOptsQI(envOpts4Of(this), riid, out)
+}
+
+func envOpts4AddRefImpl(this uintptr) uintptr {
+	return uintptr(envOptsRef(envOpts4Of(this), 1))
+}
+
+func envOpts4ReleaseImpl(this uintptr) uintptr {
+	return uintptr(envOptsRef(envOpts4Of(this), -1))
+}
+
+func envOpts4GetCustomSchemesImpl(this, countOut, regsOut uintptr) uintptr {
+	if countOut == 0 || regsOut == 0 {
+		return hrPointer
+	}
+	o := envOpts4Of(this)
+	if o == nil || len(o.schemes) == 0 {
+		*(*uint32)(nativePtr(countOut)) = 0
+		*(*uintptr)(nativePtr(regsOut)) = 0
+		return hrOK
+	}
+	n := len(o.schemes)
+	arrBytes := uintptr(n) * unsafe.Sizeof(uintptr(0))
+	arrPtr := winCoTaskMemAlloc(arrBytes)
+	if arrPtr == 0 {
+		return hrOutOfMemory
+	}
+	arr := unsafe.Slice((*uintptr)(nativePtr(arrPtr)), n)
+	for i, reg := range o.schemes {
+		comAddRef(reg)
+		arr[i] = reg
+	}
+	*(*uint32)(nativePtr(countOut)) = uint32(n)
+	*(*uintptr)(nativePtr(regsOut)) = arrPtr
+	return hrOK
+}
+
 func initEnvOptsVtbls() {
 	envOptsOnce.Do(func() {
-		qi := func(o *wv2EnvOptions, riid, out uintptr) uintptr {
-			if out == 0 {
-				return hrPointer
-			}
-			if o == nil {
-				*(*uintptr)(nativePtr(out)) = 0
-				return hrFail
-			}
-			iid := *(*comGUIDType)(nativePtr(riid))
-			switch iid {
-			case iidIUnknown, iidICoreWebView2EnvironmentOptions:
-				*(*uintptr)(nativePtr(out)) = uintptr(unsafe.Pointer(o))
-				envOptsRef(o, 1)
-				return hrOK
-			case iidICoreWebView2EnvironmentOptions4:
-				if len(o.schemes) == 0 {
-					*(*uintptr)(nativePtr(out)) = 0
-					return hrNoInterface
-				}
-				*(*uintptr)(nativePtr(out)) = uintptr(unsafe.Pointer(&o.opts4))
-				envOptsRef(o, 1)
-				return hrOK
-			default:
-				*(*uintptr)(nativePtr(out)) = 0
-				return hrNoInterface
-			}
-		}
-
-		ignoreSetter := syscall.NewCallback(func(this, val uintptr) uintptr { return hrOK })
+		ignoreSetter := comNoopOK2CBAddr()
 
 		envOptsVtbl = [11]uintptr{
-			// [0] QueryInterface
-			syscall.NewCallback(func(this, riid, out uintptr) uintptr {
-				return qi(envOptsOf(this), riid, out)
-			}),
-			// [1] AddRef
-			syscall.NewCallback(func(this uintptr) uintptr {
-				return uintptr(envOptsRef(envOptsOf(this), 1))
-			}),
-			// [2] Release
-			syscall.NewCallback(func(this uintptr) uintptr {
-				return uintptr(envOptsRef(envOptsOf(this), -1))
-			}),
-			// [3] get_AdditionalBrowserArguments
-			syscall.NewCallback(func(this, out uintptr) uintptr {
-				if out == 0 {
-					return hrPointer
-				}
-				o := envOptsOf(this)
-				if o == nil || len(o.args) == 0 {
-					*(*uintptr)(nativePtr(out)) = 0
-					return hrOK
-				}
-				*(*uintptr)(nativePtr(out)) = coTaskAllocWstr(o.args)
-				return hrOK
-			}),
-			// [4] put_AdditionalBrowserArguments
-			ignoreSetter,
-			// [5] get_Language
-			syscall.NewCallback(func(this, out uintptr) uintptr {
-				if out == 0 {
-					return hrPointer
-				}
-				*(*uintptr)(nativePtr(out)) = 0
-				return hrOK
-			}),
-			// [6] put_Language
-			ignoreSetter,
-			// [7] get_TargetCompatibleBrowserVersion
-			syscall.NewCallback(func(this, out uintptr) uintptr {
-				if out == 0 {
-					return hrPointer
-				}
-				*(*uintptr)(nativePtr(out)) = coTaskAllocWstr(wv2TargetVersion)
-				return hrOK
-			}),
-			// [8] put_TargetCompatibleBrowserVersion
-			ignoreSetter,
-			// [9] get_AllowSingleSignOnUsingOSPrimaryAccount
-			syscall.NewCallback(func(this, out uintptr) uintptr {
-				if out == 0 {
-					return hrPointer
-				}
-				*(*int32)(nativePtr(out)) = 0
-				return hrOK
-			}),
-			// [10] put_AllowSingleSignOnUsingOSPrimaryAccount
-			ignoreSetter,
+			envOptsQICBAddr(),
+			envOptsAddRefCBAddr(),
+			envOptsReleaseCBAddr(),
+			envOptsGetAdditionalArgsCBAddr(),
+			ignoreSetter, // [4] put_AdditionalBrowserArguments
+			envOptsGetLanguageCBAddr(),
+			ignoreSetter, // [6] put_Language
+			envOptsGetTargetVersionCBAddr(),
+			ignoreSetter, // [8] put_TargetCompatibleBrowserVersion
+			envOptsGetAllowSSOCBAddr(),
+			ignoreSetter, // [10] put_AllowSingleSignOnUsingOSPrimaryAccount
 		}
 
 		envOpts4Vtbl = [5]uintptr{
-			// [0] QueryInterface
-			syscall.NewCallback(func(this, riid, out uintptr) uintptr {
-				return qi(envOpts4Of(this), riid, out)
-			}),
-			// [1] AddRef
-			syscall.NewCallback(func(this uintptr) uintptr {
-				return uintptr(envOptsRef(envOpts4Of(this), 1))
-			}),
-			// [2] Release
-			syscall.NewCallback(func(this uintptr) uintptr {
-				return uintptr(envOptsRef(envOpts4Of(this), -1))
-			}),
-			// [3] GetCustomSchemeRegistrations(UINT32 *count, ICoreWebView2CustomSchemeRegistration ***regs)
-			syscall.NewCallback(func(this, countOut, regsOut uintptr) uintptr {
-				if countOut == 0 || regsOut == 0 {
-					return hrPointer
-				}
-				o := envOpts4Of(this)
-				if o == nil || len(o.schemes) == 0 {
-					*(*uint32)(nativePtr(countOut)) = 0
-					*(*uintptr)(nativePtr(regsOut)) = 0
-					return hrOK
-				}
-				n := len(o.schemes)
-				arrBytes := uintptr(n) * unsafe.Sizeof(uintptr(0))
-				arrPtr, _, _ := procCoTaskMemAlloc.Call(arrBytes)
-				if arrPtr == 0 {
-					return hrOutOfMemory
-				}
-				arr := unsafe.Slice((*uintptr)(nativePtr(arrPtr)), n)
-				for i, reg := range o.schemes {
-					comAddRef(reg)
-					arr[i] = reg
-				}
-				*(*uint32)(nativePtr(countOut)) = uint32(n)
-				*(*uintptr)(nativePtr(regsOut)) = arrPtr
-				return hrOK
-			}),
-			// [4] SetCustomSchemeRegistrations
-			syscall.NewCallback(func(this, count, regs uintptr) uintptr {
-				return hrOK
-			}),
+			envOpts4QICBAddr(),
+			envOpts4AddRefCBAddr(),
+			envOpts4ReleaseCBAddr(),
+			envOpts4GetCustomSchemesCBAddr(),
+			comNoopOK3CBAddr(), // [4] SetCustomSchemeRegistrations
 		}
 	})
 }
@@ -1076,7 +1370,7 @@ func sanitizeWinFolder(name string) string {
 	return strings.TrimSpace(b.String())
 }
 
-func loadWV2ClientProc(dllPath string) (*windows.LazyProc, error) {
+func loadWV2ClientProc(dllPath string) (uintptr, error) {
 	wv2ClientMu.Lock()
 	dll := wv2ClientDLLs[dllPath]
 	if dll == nil {
@@ -1086,9 +1380,9 @@ func loadWV2ClientProc(dllPath string) (*windows.LazyProc, error) {
 	wv2ClientMu.Unlock()
 	proc := dll.NewProc("CreateWebViewEnvironmentWithOptionsInternal")
 	if err := proc.Find(); err != nil {
-		return nil, fmt.Errorf("%w: %s missing CreateWebViewEnvironmentWithOptionsInternal: %v", protocol.ErrRuntimeUnavailable, dllPath, err)
+		return 0, fmt.Errorf("%w: %s missing CreateWebViewEnvironmentWithOptionsInternal: %v", protocol.ErrRuntimeUnavailable, dllPath, err)
 	}
-	return proc, nil
+	return proc.Addr(), nil
 }
 
 // acquireWV2Environment obtains a cached ICoreWebView2Environment* for the
@@ -1122,15 +1416,19 @@ func acquireWV2Environment(dataDir, args string, schemes []string, done func(env
 		wv2EnvCacheMu.Lock()
 		waiters := ent.waiters
 		ent.waiters = nil
-		if err == nil && env != 0 {
+		evicted := wv2EnvCache[key] != ent
+		if !evicted && err == nil && env != 0 {
 			ent.env = env
 			ent.ready = true
-		} else {
+		} else if !evicted {
 			delete(wv2EnvCache, key)
 		}
 		wv2EnvCacheMu.Unlock()
 		for _, fn := range waiters {
 			fn(env, err)
+		}
+		if evicted && env != 0 {
+			comRelease(env)
 		}
 	}
 
@@ -1139,7 +1437,7 @@ func acquireWV2Environment(dataDir, args string, schemes []string, done func(env
 		finish(0, fmt.Errorf("%w: %v", protocol.ErrRuntimeUnavailable, err))
 		return
 	}
-	proc, err := loadWV2ClientProc(rt.ClientDLL)
+	procAddr, err := loadWV2ClientProc(rt.ClientDLL)
 	if err != nil {
 		finish(0, err)
 		return
@@ -1149,7 +1447,7 @@ func acquireWV2Environment(dataDir, args string, schemes []string, done func(env
 		return
 	}
 
-	runtimeType := uintptr(0)
+	var runtimeType int32
 	if rt.Fixed {
 		runtimeType = 1
 	}
@@ -1169,8 +1467,7 @@ func acquireWV2Environment(dataDir, args string, schemes []string, done func(env
 			comAddRef(env)
 			onDone(env, nil)
 		}, func(h uintptr) uintptr {
-			r, _, _ := proc.Call(1, runtimeType, uintptr(unsafe.Pointer(dataDirW)), options, h)
-			return r
+			return wv2CreateEnvWithOptionsInternal(procAddr, true, runtimeType, dataDirW, options, h)
 		})
 		if hrFailed(hr) {
 			onDone(0, hrError("CreateWebViewEnvironmentWithOptionsInternal", hr))
@@ -1185,4 +1482,21 @@ func acquireWV2Environment(dataDir, args string, schemes []string, done func(env
 		}
 		finish(env, err)
 	})
+}
+
+// releaseWV2EnvCacheMain releases all cached ICoreWebView2Environment*
+// interfaces on the Windows UI (STA) main thread.
+func releaseWV2EnvCacheMain() {
+	wv2EnvCacheMu.Lock()
+	envs := make([]uintptr, 0, len(wv2EnvCache))
+	for k, ent := range wv2EnvCache {
+		if ent.ready && ent.env != 0 {
+			envs = append(envs, ent.env)
+		}
+		delete(wv2EnvCache, k)
+	}
+	wv2EnvCacheMu.Unlock()
+	for _, env := range envs {
+		comRelease(env)
+	}
 }

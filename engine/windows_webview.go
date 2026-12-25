@@ -16,7 +16,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -236,7 +235,7 @@ func newWindowsBackend(win *etch.Window, opts protocol.Options, cb protocol.Call
 			}, nil)
 		} else if opts.URL != "" {
 			b.whenReadyMain(func() {
-				comCall(b.webview, wvNavigate, uintptr(unsafe.Pointer(utf16Ptr(opts.URL))))
+				wv2Navigate(b.webview, utf16Ptr(opts.URL))
 			}, nil)
 		}
 		acquireWV2Environment(b.dataDir, b.browserArgs, b.schemeNames, func(env uintptr, envErr error) {
@@ -324,7 +323,7 @@ func (b *windowsBackend) createControllerMain() {
 		if b.closed.Load() {
 			if comp != 0 {
 				if ctl := comQueryInterface(comp, &iidICoreWebView2Controller); ctl != 0 {
-					comCall(ctl, ctlClose)
+					wv2CtlClose(ctl)
 					comRelease(ctl)
 				}
 			}
@@ -352,17 +351,17 @@ func (b *windowsBackend) invokeCreateCompositionController(handler uintptr) uint
 		}
 		defer comRelease(env10)
 		var ctlOpts uintptr
-		if hr := comCall(env10, env10CreateControllerOptions, uintptr(unsafe.Pointer(&ctlOpts))); hrFailed(hr) || ctlOpts == 0 {
+		if hr := wv2Env10CreateControllerOptions(env10, &ctlOpts); hrFailed(hr) || ctlOpts == 0 {
 			return hr
 		}
 		defer comRelease(ctlOpts)
-		if hr := comCall(ctlOpts, ctlOptsPutProfileName, uintptr(unsafe.Pointer(utf16Ptr(b.profileName)))); hrFailed(hr) {
+		if hr := wv2CtlOptsPutProfileName(ctlOpts, utf16Ptr(b.profileName)); hrFailed(hr) {
 			return hr
 		}
-		if hr := comCall(ctlOpts, ctlOptsPutIsInPrivateModeEnabled, 1); hrFailed(hr) {
+		if hr := wv2CtlOptsPutIsInPrivateModeEnabled(ctlOpts, 1); hrFailed(hr) {
 			return hr
 		}
-		return comCall(env10, env10CreateCompositionControllerWithOptions, b.surfaceHWND, ctlOpts, handler)
+		return wv2Env10CreateCompositionControllerWithOptions(env10, b.surfaceHWND, ctlOpts, handler)
 	}
 
 	env3 := comQueryInterface(b.env, &iidICoreWebView2Environment3)
@@ -370,7 +369,7 @@ func (b *windowsBackend) invokeCreateCompositionController(handler uintptr) uint
 		return hrNoInterface
 	}
 	defer comRelease(env3)
-	return comCall(env3, env3CreateCompositionController, b.surfaceHWND, handler)
+	return wv2Env3CreateCompositionController(env3, b.surfaceHWND, handler)
 }
 
 func (b *windowsBackend) handleCreateFailureMain(hr uintptr) {
@@ -403,30 +402,30 @@ func (b *windowsBackend) setupControllerMain(comp uintptr) {
 	}
 	b.controller = controller
 	if b.visual != 0 {
-		comCall(comp, compPutRootVisualTarget, b.visual)
+		wv2CompPutRootVisualTarget(comp, b.visual)
 	}
-	comCall(controller, ctlGetCoreWebView2, uintptr(unsafe.Pointer(&b.webview)))
+	wv2CtlGetCoreWebView2(controller, &b.webview)
 	if b.webview == 0 {
 		b.failInitMain(errors.New("etch-webview: failed to obtain ICoreWebView2"))
 		return
 	}
-	comCall(b.webview, wvGetSettings, uintptr(unsafe.Pointer(&b.settings)))
+	wv2GetSettings(b.webview, &b.settings)
 
 	// Configure core settings.
 	if b.settings != 0 {
-		comCall(b.settings, setPutIsScriptEnabled, 1)
-		comCall(b.settings, setPutIsWebMessageEnabled, 1)
-		comCall(b.settings, setPutAreDefaultScriptDialogsEnabled, 1)
-		comCall(b.settings, setPutIsStatusBarEnabled, 0)
-		comCall(b.settings, setPutAreDevToolsEnabled, boolArg(b.opts.DevTools))
-		comCall(b.settings, setPutAreDefaultContextMenusEnabled, 1)
+		wv2SetPutIsScriptEnabled(b.settings, 1)
+		wv2SetPutIsWebMessageEnabled(b.settings, 1)
+		wv2SetPutAreDefaultScriptDialogsEnabled(b.settings, 1)
+		wv2SetPutIsStatusBarEnabled(b.settings, 0)
+		wv2SetPutAreDevToolsEnabled(b.settings, boolArg(b.opts.DevTools))
+		wv2SetPutAreDefaultContextMenusEnabled(b.settings, 1)
 		if s3 := comQueryInterface(b.settings, &iidICoreWebView2Settings3); s3 != 0 {
-			comCall(s3, set3PutAreBrowserAcceleratorKeysEnabled, boolArg(b.opts.DevTools))
+			wv2Set3PutAreBrowserAcceleratorKeysEnabled(s3, boolArg(b.opts.DevTools))
 			comRelease(s3)
 		}
 		if b.opts.UserAgent != "" {
 			if s2 := comQueryInterface(b.settings, &iidICoreWebView2Settings2); s2 != 0 {
-				comCall(s2, set2PutUserAgent, uintptr(unsafe.Pointer(utf16Ptr(b.opts.UserAgent))))
+				wv2Set2PutUserAgent(s2, utf16Ptr(b.opts.UserAgent))
 				comRelease(s2)
 			}
 		}
@@ -437,7 +436,7 @@ func (b *windowsBackend) setupControllerMain(comp uintptr) {
 
 	// Seed initial cursor and subscribe to composition/controller events.
 	var initCursor uintptr
-	if !hrFailed(comCall(comp, compGetCursor, uintptr(unsafe.Pointer(&initCursor)))) && initCursor != 0 {
+	if !hrFailed(wv2CompGetCursor(comp, &initCursor)) && initCursor != 0 {
 		b.cursor.Store(initCursor)
 	}
 
@@ -447,26 +446,26 @@ func (b *windowsBackend) setupControllerMain(comp uintptr) {
 			return
 		}
 		var cur uintptr
-		if !hrFailed(comCall(b.comp, compGetCursor, uintptr(unsafe.Pointer(&cur)))) {
+		if !hrFailed(wv2CompGetCursor(b.comp, &cur)) {
 			b.cursor.Store(cur)
 			if b.host != nil {
 				b.host.NotifyCursorChanged()
 			}
 		}
 	}, func(h uintptr) uintptr {
-		return comCall(comp, compAddCursorChanged, h, uintptr(unsafe.Pointer(&tok)))
+		return wv2CompAddCursorChanged(comp, h, &tok)
 	})
 
 	withCOMHandler(func(_, _ uintptr) {
 		b.focused.Store(true)
 	}, func(h uintptr) uintptr {
-		return comCall(controller, ctlAddGotFocus, h, uintptr(unsafe.Pointer(&tok)))
+		return wv2CtlAddGotFocus(controller, h, &tok)
 	})
 
 	withCOMHandler(func(_, _ uintptr) {
 		b.focused.Store(false)
 	}, func(h uintptr) uintptr {
-		return comCall(controller, ctlAddLostFocus, h, uintptr(unsafe.Pointer(&tok)))
+		return wv2CtlAddLostFocus(controller, h, &tok)
 	})
 
 	withCOMHandler(func(_, args uintptr) {
@@ -474,17 +473,17 @@ func (b *windowsBackend) setupControllerMain(comp uintptr) {
 			return
 		}
 		var reason int32
-		comCall(args, moveFocusGetReason, uintptr(unsafe.Pointer(&reason)))
-		comCall(args, moveFocusPutHandled, 1)
+		wv2MoveFocusGetReason(args, &reason)
+		wv2MoveFocusPutHandled(args, 1)
 		if b.host != nil {
 			b.host.TabOut(reason == moveFocusPrevious)
 		}
 	}, func(h uintptr) uintptr {
-		return comCall(controller, ctlAddMoveFocusRequested, h, uintptr(unsafe.Pointer(&tok)))
+		return wv2CtlAddMoveFocusRequested(controller, h, &tok)
 	})
 
 	withCOMHandler(b.handleAcceleratorKey, func(h uintptr) uintptr {
-		return comCall(controller, ctlAddAcceleratorKeyPressed, h, uintptr(unsafe.Pointer(&tok)))
+		return wv2CtlAddAcceleratorKeyPressed(controller, h, &tok)
 	})
 
 	withCOMHandler(func(_, _ uintptr) {
@@ -492,31 +491,31 @@ func (b *windowsBackend) setupControllerMain(comp uintptr) {
 			return
 		}
 		var f float64
-		if !hrFailed(comCall(b.controller, ctlGetZoomFactor, uintptr(unsafe.Pointer(&f)))) && f > 0 {
+		if !hrFailed(wv2CtlGetZoomFactor(b.controller, &f)) && f > 0 {
 			b.zoomBits.Store(math.Float64bits(f))
 		}
 	}, func(h uintptr) uintptr {
-		return comCall(controller, ctlAddZoomFactorChanged, h, uintptr(unsafe.Pointer(&tok)))
+		return wv2CtlAddZoomFactorChanged(controller, h, &tok)
 	})
 
 	// Subscribe to ICoreWebView2 lifecycle, navigation, message, scheme, and
 	// audio events.
-	addWV := func(slot int, fn func(sender, args uintptr)) {
+	addWV := func(add func(self, handler uintptr, token *int64) uintptr, fn func(sender, args uintptr)) {
 		withCOMHandler(fn, func(h uintptr) uintptr {
-			return comCall(b.webview, slot, h, uintptr(unsafe.Pointer(&tok)))
+			return add(b.webview, h, &tok)
 		})
 	}
-	addWV(wvAddNavigationStarting, func(s, a uintptr) { b.onNavigationStartingMain(a, true) })
-	addWV(wvAddFrameNavigationStarting, func(s, a uintptr) { b.onNavigationStartingMain(a, false) })
-	addWV(wvAddContentLoading, b.onContentLoadingMain)
-	addWV(wvAddSourceChanged, b.onSourceChangedMain)
-	addWV(wvAddHistoryChanged, b.onHistoryChangedMain)
-	addWV(wvAddNavigationCompleted, b.onNavigationCompletedMain)
-	addWV(wvAddDocumentTitleChanged, b.onTitleChangedMain)
-	addWV(wvAddWebMessageReceived, b.onWebMessageReceivedMain)
-	addWV(wvAddNewWindowRequested, b.onNewWindowRequestedMain)
-	addWV(wvAddProcessFailed, b.onProcessFailedMain)
-	addWV(wvAddWebResourceRequested, b.onWebResourceRequestedMain)
+	addWV(wv2AddNavigationStarting, func(s, a uintptr) { b.onNavigationStartingMain(a, true) })
+	addWV(wv2AddFrameNavigationStarting, func(s, a uintptr) { b.onNavigationStartingMain(a, false) })
+	addWV(wv2AddContentLoading, b.onContentLoadingMain)
+	addWV(wv2AddSourceChanged, b.onSourceChangedMain)
+	addWV(wv2AddHistoryChanged, b.onHistoryChangedMain)
+	addWV(wv2AddNavigationCompleted, b.onNavigationCompletedMain)
+	addWV(wv2AddDocumentTitleChanged, b.onTitleChangedMain)
+	addWV(wv2AddWebMessageReceived, b.onWebMessageReceivedMain)
+	addWV(wv2AddNewWindowRequested, b.onNewWindowRequestedMain)
+	addWV(wv2AddProcessFailed, b.onProcessFailedMain)
+	addWV(wv2AddWebResourceRequested, b.onWebResourceRequestedMain)
 
 	for _, scheme := range b.schemeNames {
 		b.addResourceFilterMain(scheme + "://*")
@@ -526,7 +525,7 @@ func (b *windowsBackend) setupControllerMain(comp uintptr) {
 		withCOMHandler(func(_, _ uintptr) {
 			b.onMutedChangedMain()
 		}, func(h uintptr) uintptr {
-			return comCall(wv8, wv8AddIsMutedChanged, h, uintptr(unsafe.Pointer(&tok)))
+			return wv2_8AddIsMutedChanged(wv8, h, &tok)
 		})
 		comRelease(wv8)
 		if b.muted.Load() {
@@ -537,10 +536,10 @@ func (b *windowsBackend) setupControllerMain(comp uintptr) {
 	// Apply queued bounds/visibility, zoom, and focus.
 	b.applyBoundsLockedMain()
 	if z := math.Float64frombits(b.zoomBits.Load()); z > 0 && z != 1.0 {
-		putControllerZoom(controller, z)
+		wv2CtlPutZoomFactor(controller, z)
 	}
 	if b.wantFocus {
-		comCall(controller, ctlMoveFocus, moveFocusProgrammatic)
+		wv2CtlMoveFocus(controller, moveFocusProgrammatic)
 	}
 
 	// Mark ready and flush all pre-ready queued calls in order.
@@ -567,9 +566,9 @@ func (b *windowsBackend) applyBoundsLockedMain() {
 		return
 	}
 	if b.bounds.Right > b.bounds.Left && b.bounds.Bottom > b.bounds.Top {
-		putControllerBounds(b.controller, b.bounds)
+		wv2CtlPutBounds(b.controller, b.bounds)
 	}
-	comCall(b.controller, ctlPutIsVisible, boolArg(b.visible))
+	wv2CtlPutIsVisible(b.controller, boolArg(b.visible))
 }
 
 func (b *windowsBackend) applyBackgroundMain() {
@@ -588,19 +587,19 @@ func (b *windowsBackend) applyBackgroundMain() {
 
 	// COREWEBVIEW2_COLOR is struct { BYTE A, R, G, B }. WebView2 only permits
 	// A == 0 (transparent) or A == 255 (opaque).
-	var packed uint32 = 0xFFFFFFFF
+	color := wv2Color{A: 0xFF, R: 0xFF, G: 0xFF, B: 0xFF}
 	switch {
 	case hasBG:
 		c := bg.Resolve(isWindowsDarkTheme())
 		if c.A == 0 {
-			packed = 0
+			color = wv2Color{}
 		} else {
-			packed = 0xFF | uint32(c.R)<<8 | uint32(c.G)<<16 | uint32(c.B)<<24
+			color = wv2Color{A: 0xFF, R: c.R, G: c.G, B: c.B}
 		}
 	case transparent:
-		packed = 0
+		color = wv2Color{}
 	}
-	comCall(ctl2, ctl2PutDefaultBackgroundColor, uintptr(packed))
+	wv2Ctl2PutDefaultBackgroundColor(ctl2, color)
 }
 
 func isWindowsDarkTheme() bool {
@@ -622,14 +621,13 @@ func (b *windowsBackend) addResourceFilterMain(pattern string) {
 	}
 	uriW := utf16Ptr(pattern)
 	if wv22 := comQueryInterface(b.webview, &iidICoreWebView2_22); wv22 != 0 {
-		hr := comCall(wv22, wv22AddWebResourceRequestedFilterWithRequestSourceKinds,
-			uintptr(unsafe.Pointer(uriW)), webResourceContextAll, webResourceSourceDocument)
+		hr := wv2_22AddWebResourceRequestedFilterWithRequestSourceKinds(wv22, uriW, webResourceContextAll, webResourceSourceDocument)
 		comRelease(wv22)
 		if !hrFailed(hr) {
 			return
 		}
 	}
-	comCall(b.webview, wvAddWebResourceRequestedFilter, uintptr(unsafe.Pointer(uriW)), webResourceContextAll)
+	wv2AddWebResourceRequestedFilter(b.webview, uriW, webResourceContextAll)
 }
 
 func (b *windowsBackend) installUserScriptsMain() {
@@ -647,10 +645,10 @@ func (b *windowsBackend) installUserScriptsMain() {
 			if b.scriptGen == gen {
 				b.scriptIDs = append(b.scriptIDs, id)
 			} else {
-				comCall(b.webview, wvRemoveScriptToExecuteOnDocumentCreated, uintptr(unsafe.Pointer(utf16Ptr(id))))
+				wv2RemoveScriptToExecuteOnDocumentCreated(b.webview, utf16Ptr(id))
 			}
 		}, func(h uintptr) uintptr {
-			return comCall(b.webview, wvAddScriptToExecuteOnDocumentCreated, uintptr(unsafe.Pointer(utf16Ptr(src))), h)
+			return wv2AddScriptToExecuteOnDocumentCreated(b.webview, utf16Ptr(src), h)
 		})
 	}
 }
@@ -674,7 +672,7 @@ func (b *windowsBackend) readSourceMain() string {
 		return ""
 	}
 	var p uintptr
-	if hrFailed(comCall(b.webview, wvGetSource, uintptr(unsafe.Pointer(&p)))) {
+	if hrFailed(wv2GetSource(b.webview, &p)) {
 		return ""
 	}
 	u := takeCoTaskWstr(p)
@@ -689,7 +687,7 @@ func (b *windowsBackend) readTitleMain() string {
 		return ""
 	}
 	var p uintptr
-	if hrFailed(comCall(b.webview, wvGetDocumentTitle, uintptr(unsafe.Pointer(&p)))) {
+	if hrFailed(wv2GetDocumentTitle(b.webview, &p)) {
 		return ""
 	}
 	t := takeCoTaskWstr(p)
@@ -704,10 +702,10 @@ func (b *windowsBackend) refreshHistoryMain() {
 		return
 	}
 	var back, fwd int32
-	if !hrFailed(comCall(b.webview, wvGetCanGoBack, uintptr(unsafe.Pointer(&back)))) {
+	if !hrFailed(wv2GetCanGoBack(b.webview, &back)) {
 		b.canGoBack.Store(back != 0)
 	}
-	if !hrFailed(comCall(b.webview, wvGetCanGoForward, uintptr(unsafe.Pointer(&fwd)))) {
+	if !hrFailed(wv2GetCanGoForward(b.webview, &fwd)) {
 		b.canGoForward.Store(fwd != 0)
 	}
 }
@@ -717,10 +715,10 @@ func (b *windowsBackend) onNavigationStartingMain(args uintptr, isMainFrame bool
 		return
 	}
 	var uriPtr uintptr
-	comCall(args, navStartingGetURI, uintptr(unsafe.Pointer(&uriPtr)))
+	wv2NavStartingGetURI(args, &uriPtr)
 	uri := takeCoTaskWstr(uriPtr)
 	var user int32
-	comCall(args, navStartingGetIsUserInitiated, uintptr(unsafe.Pointer(&user)))
+	wv2NavStartingGetIsUserInitiated(args, &user)
 
 	if b.cb.OnNavigation != nil {
 		decision := b.cb.OnNavigation(protocol.NavigationEvent{
@@ -729,7 +727,7 @@ func (b *windowsBackend) onNavigationStartingMain(args uintptr, isMainFrame bool
 			UserInitiated: user != 0,
 		})
 		if decision == protocol.NavigationCancel {
-			comCall(args, navStartingPutCancel, 1)
+			wv2NavStartingPutCancel(args, 1)
 			return
 		}
 	}
@@ -790,7 +788,7 @@ func (b *windowsBackend) onNavigationCompletedMain(_, args uintptr) {
 	b.refreshHistoryMain()
 
 	var ok int32
-	comCall(args, navCompletedGetIsSuccess, uintptr(unsafe.Pointer(&ok)))
+	wv2NavCompletedGetIsSuccess(args, &ok)
 	if ok != 0 {
 		if b.cb.OnLoadChanged != nil {
 			b.cb.OnLoadChanged(protocol.LoadEvent{
@@ -801,7 +799,7 @@ func (b *windowsBackend) onNavigationCompletedMain(_, args uintptr) {
 		return
 	}
 	var status int32
-	comCall(args, navCompletedGetWebErrorStatus, uintptr(unsafe.Pointer(&status)))
+	wv2NavCompletedGetWebErrorStatus(args, &status)
 	if status == webErrorStatusCanceled {
 		return
 	}
@@ -829,12 +827,12 @@ func (b *windowsBackend) onWebMessageReceivedMain(_, args uintptr) {
 		return
 	}
 	var srcPtr uintptr
-	comCall(args, msgGetSource, uintptr(unsafe.Pointer(&srcPtr)))
+	wv2MsgGetSource(args, &srcPtr)
 	origin := protocol.OriginOf(takeCoTaskWstr(srcPtr))
 
 	var bodyPtr uintptr
-	if hrFailed(comCall(args, msgTryGetWebMessageAsString, uintptr(unsafe.Pointer(&bodyPtr)))) {
-		if hrFailed(comCall(args, msgGetWebMessageAsJson, uintptr(unsafe.Pointer(&bodyPtr)))) {
+	if hrFailed(wv2MsgTryGetWebMessageAsString(args, &bodyPtr)) {
+		if hrFailed(wv2MsgGetWebMessageAsJson(args, &bodyPtr)) {
 			return
 		}
 	}
@@ -851,12 +849,12 @@ func (b *windowsBackend) onNewWindowRequestedMain(_, args uintptr) {
 	if b.closed.Load() || args == 0 {
 		return
 	}
-	comCall(args, newWinPutHandled, 1)
+	wv2NewWinPutHandled(args, 1)
 	var uriPtr uintptr
-	comCall(args, newWinGetURI, uintptr(unsafe.Pointer(&uriPtr)))
+	wv2NewWinGetURI(args, &uriPtr)
 	uri := takeCoTaskWstr(uriPtr)
 	var user int32
-	comCall(args, newWinGetIsUserInitiated, uintptr(unsafe.Pointer(&user)))
+	wv2NewWinGetIsUserInitiated(args, &user)
 	if b.cb.OnNewWindow != nil {
 		b.cb.OnNewWindow(protocol.NewWindowEvent{
 			URL:           uri,
@@ -870,7 +868,7 @@ func (b *windowsBackend) onProcessFailedMain(_, args uintptr) {
 		return
 	}
 	var kind int32
-	comCall(args, procFailedGetKind, uintptr(unsafe.Pointer(&kind)))
+	wv2ProcFailedGetKind(args, &kind)
 	ev := protocol.ProcessFailedEvent{
 		Kind:        protocol.ProcessFailureUnknown,
 		Reason:      fmt.Sprintf("process-failed-%d", kind),
@@ -904,17 +902,17 @@ func (b *windowsBackend) onWebResourceRequestedMain(_, args uintptr) {
 		return
 	}
 	var req uintptr
-	if hrFailed(comCall(args, resReqGetRequest, uintptr(unsafe.Pointer(&req)))) || req == 0 {
+	if hrFailed(wv2ResReqGetRequest(args, &req)) || req == 0 {
 		return
 	}
 	defer comRelease(req)
 
 	var uriPtr uintptr
-	comCall(req, reqGetURI, uintptr(unsafe.Pointer(&uriPtr)))
+	wv2ReqGetURI(req, &uriPtr)
 	uri := takeCoTaskWstr(uriPtr)
 
 	var resCtx int32
-	comCall(args, resReqGetResourceContext, uintptr(unsafe.Pointer(&resCtx)))
+	wv2ResReqGetResourceContext(args, &resCtx)
 
 	if resCtx == webResourceContextDocument {
 		if html, ok := b.htmlDocs[uri]; ok {
@@ -932,7 +930,7 @@ func (b *windowsBackend) onWebResourceRequestedMain(_, args uintptr) {
 	}
 
 	var methodPtr uintptr
-	comCall(req, reqGetMethod, uintptr(unsafe.Pointer(&methodPtr)))
+	wv2ReqGetMethod(req, &methodPtr)
 	method := takeCoTaskWstr(methodPtr)
 	hdr := readWV2RequestHeaders(req)
 	if resCtx == webResourceContextMedia {
@@ -942,13 +940,13 @@ func (b *windowsBackend) onWebResourceRequestedMain(_, args uintptr) {
 	}
 	var body []byte
 	var content uintptr
-	if !hrFailed(comCall(req, reqGetContent, uintptr(unsafe.Pointer(&content)))) && content != 0 {
+	if !hrFailed(wv2ReqGetContent(req, &content)) && content != 0 {
 		body = readAllStream(content)
 		comRelease(content)
 	}
 
 	var deferral uintptr
-	if hrFailed(comCall(args, resReqGetDeferral, uintptr(unsafe.Pointer(&deferral)))) || deferral == 0 {
+	if hrFailed(wv2ResReqGetDeferral(args, &deferral)) || deferral == 0 {
 		return
 	}
 	comAddRef(args)
@@ -1004,7 +1002,7 @@ func (b *windowsBackend) completeSchemeRequestMain(reqID uint64, args, deferral 
 			}, msg)
 		}
 	}
-	comCall(deferral, deferralComplete)
+	wv2DeferralComplete(deferral)
 }
 
 func (b *windowsBackend) respondWebResourceMain(args uintptr, status int, reason string, header http.Header, body []byte) {
@@ -1022,15 +1020,7 @@ func (b *windowsBackend) respondWebResourceMain(args uintptr, status int, reason
 	}
 	stream := newMemStream(body)
 	var resp uintptr
-	hr := comCall(
-		b.env,
-		envCreateWebResourceResponse,
-		stream,
-		uintptr(status),
-		uintptr(unsafe.Pointer(utf16Ptr(reason))),
-		uintptr(unsafe.Pointer(utf16Ptr(""))),
-		uintptr(unsafe.Pointer(&resp)),
-	)
+	hr := wv2EnvCreateWebResourceResponse(b.env, stream, int32(status), utf16Ptr(reason), utf16Ptr(""), &resp)
 	comRelease(stream)
 	if hrFailed(hr) || resp == 0 {
 		return
@@ -1039,41 +1029,41 @@ func (b *windowsBackend) respondWebResourceMain(args uintptr, status int, reason
 
 	if len(header) > 0 {
 		var respHdrs uintptr
-		if !hrFailed(comCall(resp, respGetHeaders, uintptr(unsafe.Pointer(&respHdrs)))) && respHdrs != 0 {
+		if !hrFailed(wv2RespGetHeaders(resp, &respHdrs)) && respHdrs != 0 {
 			for k, vals := range header {
 				kw := utf16Ptr(k)
 				for _, v := range vals {
-					comCall(respHdrs, respHdrAppendHeader, uintptr(unsafe.Pointer(kw)), uintptr(unsafe.Pointer(utf16Ptr(v))))
+					wv2RespHdrAppendHeader(respHdrs, kw, utf16Ptr(v))
 				}
 			}
 			comRelease(respHdrs)
 		}
 	}
-	comCall(args, resReqPutResponse, resp)
+	wv2ResReqPutResponse(args, resp)
 }
 
 func readWV2RequestHeaders(req uintptr) http.Header {
 	h := make(http.Header)
 	var headers, iter uintptr
-	if hrFailed(comCall(req, reqGetHeaders, uintptr(unsafe.Pointer(&headers)))) || headers == 0 {
+	if hrFailed(wv2ReqGetHeaders(req, &headers)) || headers == 0 {
 		return h
 	}
 	defer comRelease(headers)
-	if hrFailed(comCall(headers, headersGetIterator, uintptr(unsafe.Pointer(&iter)))) || iter == 0 {
+	if hrFailed(wv2HeadersGetIterator(headers, &iter)) || iter == 0 {
 		return h
 	}
 	defer comRelease(iter)
 	for {
 		var has int32
-		if hrFailed(comCall(iter, iterGetHasCurrentHeader, uintptr(unsafe.Pointer(&has)))) || has == 0 {
+		if hrFailed(wv2IterGetHasCurrentHeader(iter, &has)) || has == 0 {
 			return h
 		}
 		var namePtr, valPtr uintptr
-		if !hrFailed(comCall(iter, iterGetCurrentHeader, uintptr(unsafe.Pointer(&namePtr)), uintptr(unsafe.Pointer(&valPtr)))) {
+		if !hrFailed(wv2IterGetCurrentHeader(iter, &namePtr, &valPtr)) {
 			h.Add(takeCoTaskWstr(namePtr), takeCoTaskWstr(valPtr))
 		}
 		var more int32
-		if hrFailed(comCall(iter, iterMoveNext, uintptr(unsafe.Pointer(&more)))) || more == 0 {
+		if hrFailed(wv2IterMoveNext(iter, &more)) || more == 0 {
 			return h
 		}
 	}
@@ -1102,11 +1092,7 @@ func (b *windowsBackend) callDevToolsMain(method, params string, done func(resul
 		}
 		finish(res, nil)
 	}, func(h uintptr) uintptr {
-		return comCall(b.webview, wvCallDevToolsProtocolMethod,
-			uintptr(unsafe.Pointer(utf16Ptr(method))),
-			uintptr(unsafe.Pointer(utf16Ptr(params))),
-			h,
-		)
+		return wv2CallDevToolsProtocolMethod(b.webview, utf16Ptr(method), utf16Ptr(params), h)
 	})
 	if hrFailed(hr) {
 		finish("", hrError(method, hr))
@@ -1137,7 +1123,7 @@ func (b *windowsBackend) completeAsync(id uint64, res wv2AsyncResult) {
 	if ch != nil {
 		ch <- res
 		if b.mainThreadID != 0 {
-			procPostThreadMessageW.Call(uintptr(b.mainThreadID), wmNull, 0, 0)
+			winPostThreadMessageW(b.mainThreadID, wmNull, 0, 0)
 		}
 	}
 }
@@ -1163,7 +1149,7 @@ func (b *windowsBackend) failAllAsync(err error) {
 		c()
 	}
 	if b.mainThreadID != 0 {
-		procPostThreadMessageW.Call(uintptr(b.mainThreadID), wmNull, 0, 0)
+		winPostThreadMessageW(b.mainThreadID, wmNull, 0, 0)
 	}
 }
 
@@ -1180,18 +1166,6 @@ func (b *windowsBackend) waitAsync(ctx context.Context, id uint64, ch <-chan wv2
 	}
 }
 
-type winMSG struct {
-	HWND    uintptr
-	Message uint32
-	_       uint32
-	WParam  uintptr
-	LParam  uintptr
-	Time    uint32
-	PtX     int32
-	PtY     int32
-	_       uint32
-}
-
 const (
 	pmRemove           = 0x0001
 	qsAllInput         = 0x04FF
@@ -1205,7 +1179,7 @@ func (b *windowsBackend) pumpWin32Until(ctx context.Context, id uint64, ch <-cha
 		go func() {
 			select {
 			case <-ctx.Done():
-				procPostThreadMessageW.Call(uintptr(b.mainThreadID), wmNull, 0, 0)
+				winPostThreadMessageW(b.mainThreadID, wmNull, 0, 0)
 			case <-done:
 			}
 		}()
@@ -1224,18 +1198,17 @@ func (b *windowsBackend) pumpWin32Until(ctx context.Context, id uint64, ch <-cha
 		}
 		pumped := false
 		for {
-			r, _, _ := procPeekMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0, pmRemove)
-			if r == 0 {
+			if winPeekMessageW(&msg, 0, 0, 0, pmRemove) == 0 {
 				break
 			}
 			pumped = true
 			if msg.Message == 0x0012 { // WM_QUIT
-				procPostThreadMessageW.Call(uintptr(b.mainThreadID), 0x0012, msg.WParam, msg.LParam)
+				winPostThreadMessageW(b.mainThreadID, 0x0012, msg.WParam, msg.LParam)
 				b.cancelAsync(id)
 				return wv2AsyncResult{}, protocol.ErrClosed
 			}
-			procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
-			procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
+			winTranslateMessage(&msg)
+			winDispatchMessageW(&msg)
 			select {
 			case res := <-ch:
 				return res, res.err
@@ -1243,7 +1216,7 @@ func (b *windowsBackend) pumpWin32Until(ctx context.Context, id uint64, ch <-cha
 			}
 		}
 		if !pumped {
-			procMsgWaitForMultipleObjectsEx.Call(0, 0, 10, qsAllInput, mwmoInputAvailable)
+			winMsgWaitForMultipleObjectsEx(0, 0, 10, qsAllInput, mwmoInputAvailable)
 		}
 	}
 }
@@ -1252,7 +1225,7 @@ func (b *windowsBackend) pumpWin32Until(ctx context.Context, id uint64, ch <-cha
 
 func (b *windowsBackend) LoadURL(rawURL string) error {
 	return b.enqueue(func() {
-		comCall(b.webview, wvNavigate, uintptr(unsafe.Pointer(utf16Ptr(rawURL))))
+		wv2Navigate(b.webview, utf16Ptr(rawURL))
 	})
 }
 
@@ -1264,7 +1237,7 @@ func (b *windowsBackend) LoadHTML(html, baseURL string) error {
 
 func (b *windowsBackend) loadHTMLMain(html, baseURL string) {
 	if !shouldServeHTMLAtBase(baseURL) {
-		comCall(b.webview, wvNavigateToString, uintptr(unsafe.Pointer(utf16Ptr(html))))
+		wv2NavigateToString(b.webview, utf16Ptr(html))
 		return
 	}
 	target := canonicalHTMLBaseURL(baseURL)
@@ -1279,7 +1252,7 @@ func (b *windowsBackend) loadHTMLMain(html, baseURL string) {
 			b.addResourceFilterMain(target)
 		}
 	}
-	comCall(b.webview, wvNavigate, uintptr(unsafe.Pointer(utf16Ptr(target))))
+	wv2Navigate(b.webview, utf16Ptr(target))
 }
 
 func shouldServeHTMLAtBase(baseURL string) bool {
@@ -1307,25 +1280,25 @@ func (b *windowsBackend) Reload(ignoreCache bool) error {
 		if ignoreCache {
 			b.callDevToolsMain("Page.reload", `{"ignoreCache":true}`, func(_ string, err error) {
 				if err != nil && !b.closed.Load() && b.webview != 0 {
-					comCall(b.webview, wvReload)
+					wv2Reload(b.webview)
 				}
 			})
 			return
 		}
-		comCall(b.webview, wvReload)
+		wv2Reload(b.webview)
 	})
 }
 
 func (b *windowsBackend) StopLoading() error {
-	return b.enqueue(func() { comCall(b.webview, wvStop) })
+	return b.enqueue(func() { wv2Stop(b.webview) })
 }
 
 func (b *windowsBackend) GoBack() error {
-	return b.enqueue(func() { comCall(b.webview, wvGoBack) })
+	return b.enqueue(func() { wv2GoBack(b.webview) })
 }
 
 func (b *windowsBackend) GoForward() error {
-	return b.enqueue(func() { comCall(b.webview, wvGoForward) })
+	return b.enqueue(func() { wv2GoForward(b.webview) })
 }
 
 func (b *windowsBackend) CanGoBack() bool    { return b.canGoBack.Load() }
@@ -1347,7 +1320,7 @@ func (b *windowsBackend) Title() string {
 func (b *windowsBackend) Eval(js string) error {
 	return b.enqueue(func() {
 		withCOMHandler(func(_, _ uintptr) {}, func(h uintptr) uintptr {
-			return comCall(b.webview, wvExecuteScript, uintptr(unsafe.Pointer(utf16Ptr(js))), h)
+			return wv2ExecuteScript(b.webview, utf16Ptr(js), h)
 		})
 	})
 }
@@ -1477,7 +1450,7 @@ func (b *windowsBackend) SetUserScripts(scripts []protocol.UserScript) error {
 		}
 		b.scriptGen++
 		for _, id := range b.scriptIDs {
-			comCall(b.webview, wvRemoveScriptToExecuteOnDocumentCreated, uintptr(unsafe.Pointer(utf16Ptr(id))))
+			wv2RemoveScriptToExecuteOnDocumentCreated(b.webview, utf16Ptr(id))
 		}
 		b.scriptIDs = nil
 		b.installUserScriptsMain()
@@ -1526,7 +1499,7 @@ func (b *windowsBackend) SetZoom(factor float64) error {
 	b.zoomBits.Store(math.Float64bits(factor))
 	return b.enqueue(func() {
 		if b.controller != 0 {
-			putControllerZoom(b.controller, factor)
+			wv2CtlPutZoomFactor(b.controller, factor)
 		}
 	})
 }
@@ -1559,10 +1532,10 @@ func (b *windowsBackend) applyMutedMain() {
 	defer comRelease(wv8)
 	want := b.muted.Load()
 	var cur int32
-	if hrFailed(comCall(wv8, wv8GetIsMuted, uintptr(unsafe.Pointer(&cur)))) || (cur != 0) != want {
+	if hrFailed(wv2_8GetIsMuted(wv8, &cur)) || (cur != 0) != want {
 		b.muteInFlight = time.Now()
 	}
-	comCall(wv8, wv8PutIsMuted, boolArg(want))
+	wv2_8PutIsMuted(wv8, boolArg(want))
 }
 
 func (b *windowsBackend) onMutedChangedMain() {
@@ -1575,7 +1548,7 @@ func (b *windowsBackend) onMutedChangedMain() {
 		return
 	}
 	var cur int32
-	bad := hrFailed(comCall(wv8, wv8GetIsMuted, uintptr(unsafe.Pointer(&cur))))
+	bad := hrFailed(wv2_8GetIsMuted(wv8, &cur))
 	comRelease(wv8)
 	want := b.muted.Load()
 	if bad || (cur != 0) != want {
@@ -1593,7 +1566,7 @@ func (b *windowsBackend) OpenDevTools() error {
 		return protocol.ErrUnsupported
 	}
 	return b.enqueue(func() {
-		if !hrFailed(comCall(b.webview, wvOpenDevToolsWindow)) {
+		if !hrFailed(wv2OpenDevToolsWindow(b.webview)) {
 			b.devToolsOpen.Store(true)
 		}
 	})
@@ -1644,7 +1617,7 @@ func (b *windowsBackend) CapturePNG(ctx context.Context) ([]byte, error) {
 				data := readAllStream(stream)
 				b.completeAsync(id, wv2AsyncResult{bytes: data})
 			}, func(h uintptr) uintptr {
-				return comCall(b.webview, wvCapturePreview, capturePreviewFormatPNG, stream, h)
+				return wv2CapturePreview(b.webview, capturePreviewFormatPNG, stream, h)
 			})
 			if hrFailed(hr) {
 				comRelease(stream)
@@ -1690,7 +1663,7 @@ func (b *windowsBackend) ClearBrowsingData(ctx context.Context) error {
 				return
 			}
 			var profile uintptr
-			hr := comCall(wv13, wv13GetProfile, uintptr(unsafe.Pointer(&profile)))
+			hr := wv2_13GetProfile(wv13, &profile)
 			comRelease(wv13)
 			if hrFailed(hr) || profile == 0 {
 				b.completeAsync(id, wv2AsyncResult{err: hrError("get_Profile", hr)})
@@ -1710,7 +1683,7 @@ func (b *windowsBackend) ClearBrowsingData(ctx context.Context) error {
 				}
 				b.completeAsync(id, wv2AsyncResult{})
 			}, func(h uintptr) uintptr {
-				return comCall(p2, profile2ClearBrowsingDataAll, h)
+				return wv2Profile2ClearBrowsingDataAll(p2, h)
 			})
 			if hrFailed(callHR) {
 				b.completeAsync(id, wv2AsyncResult{err: hrError("ClearBrowsingDataAll", callHR)})
@@ -1738,7 +1711,7 @@ func (b *windowsBackend) Focus() {
 		}
 		b.wantFocus = true
 		if b.controller != 0 {
-			comCall(b.controller, ctlMoveFocus, moveFocusProgrammatic)
+			wv2CtlMoveFocus(b.controller, moveFocusProgrammatic)
 		}
 	})
 }
@@ -1777,10 +1750,10 @@ func (b *windowsBackend) Close() error {
 		b.host = nil
 
 		if b.comp != 0 {
-			comCall(b.comp, compPutRootVisualTarget, 0)
+			wv2CompPutRootVisualTarget(b.comp, 0)
 		}
 		if b.controller != 0 {
-			comCall(b.controller, ctlClose)
+			wv2CtlClose(b.controller)
 		}
 		comRelease(b.settings)
 		comRelease(b.webview)
