@@ -264,13 +264,16 @@ func TestServeSchemeRequestAndStream(t *testing.T) {
 		t.Fatalf("unexpected range resp: status=%d cr=%q body=%q", resp.StatusCode, resp.Header.Get("Content-Range"), string(resp.Body))
 	}
 
-	// 4. Out-of-bounds range -> 416.
-	resp, err = protocol.ServeSchemeRequest(context.Background(), mux, protocol.SchemeRequest{
+	// 4. Out-of-bounds range -> 416 with Content-Length: 0 even if handler set a length.
+	resp, err = protocol.ServeSchemeRequest(context.Background(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "10")
+		_, _ = w.Write([]byte("0123456789"))
+	}), protocol.SchemeRequest{
 		URL:    "app://localhost/data.bin",
 		Header: http.Header{"Range": {"bytes=20-30"}},
 	})
-	if err != nil || resp.StatusCode != http.StatusRequestedRangeNotSatisfiable {
-		t.Fatalf("unexpected 416 resp: status=%v err=%v", resp, err)
+	if err != nil || resp.StatusCode != http.StatusRequestedRangeNotSatisfiable || resp.Header.Get("Content-Length") != "0" {
+		t.Fatalf("unexpected 416 resp: status=%v cl=%q err=%v", resp, resp.Header.Get("Content-Length"), err)
 	}
 
 	// 5. Panic recovery -> 500 + non-nil error.
@@ -341,6 +344,12 @@ func TestEvalWrappingAndUnwrapping(t *testing.T) {
 	_, err = protocol.UnwrapEvalResult(`{"left":true}`)
 	if !errors.Is(err, protocol.ErrNavigated) {
 		t.Fatalf("UnwrapEvalResult left = %v, want ErrNavigated", err)
+	}
+	// Bare "" or "null" (e.g. WebView2 ExecuteScript syntax error) -> ErrEvalFailed.
+	for _, bare := range []string{"", "null"} {
+		if _, err := protocol.UnwrapEvalResult(bare); !errors.Is(err, protocol.ErrEvalFailed) {
+			t.Fatalf("UnwrapEvalResult(%q) err = %v, want ErrEvalFailed", bare, err)
+		}
 	}
 }
 

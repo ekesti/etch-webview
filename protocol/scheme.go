@@ -169,6 +169,7 @@ func ServeSchemeRequest(ctx context.Context, handler http.Handler, req SchemeReq
 			if sliced, cr, ok, unsat := sliceSingleByteRange(body, rangeHdr); unsat {
 				status = http.StatusRequestedRangeNotSatisfiable
 				hdr.Set("Content-Range", fmt.Sprintf("bytes */%d", len(body)))
+				hdr.Set("Content-Length", "0")
 				body = nil
 			} else if ok {
 				status = http.StatusPartialContent

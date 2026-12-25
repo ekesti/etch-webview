@@ -44,14 +44,11 @@ func TestLayerImportDAG(t *testing.T) {
 			}
 			return nil
 		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+		if !strings.HasSuffix(path, ".go") {
 			return nil
 		}
+		isTest := strings.HasSuffix(path, "_test.go")
 		parts := strings.Split(filepath.ToSlash(path), "/")
-		if len(parts) < 2 {
-			return nil
-		}
-		layer := parts[0]
 		f, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
 		if err != nil {
 			t.Errorf("parse %s: %v", path, err)
@@ -62,6 +59,10 @@ func TestLayerImportDAG(t *testing.T) {
 			if strings.HasPrefix(impPath, "ekesti.dev/etch/internal/") {
 				t.Errorf("%s imports forbidden Etch internal package %q", path, impPath)
 			}
+			if isTest || len(parts) < 2 {
+				continue
+			}
+			layer := parts[0]
 			if strings.HasPrefix(impPath, "ekesti.dev/etch") && !allowEtch[layer] {
 				t.Errorf("%s (layer %q) must not import Etch package %q", path, layer, impPath)
 			}

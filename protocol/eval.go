@@ -52,7 +52,7 @@ func WrapAsyncEvalBody(js string) string {
 func UnwrapEvalResult(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" || s == "null" {
-		return "null", nil
+		return "", &EvalError{Message: "script failed to compile or returned no envelope"}
 	}
 	// WebView2 ExecuteScript JSON-encodes string return values, so our envelope
 	// arrives as "\"{\\\"ok\\\":true,\\\"v\\\":42}\"". Unquote once if needed.
