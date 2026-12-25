@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"structs"
 	"sync"
 	"unsafe"
@@ -32,6 +33,15 @@ type gError struct {
 	domain  uint32
 	code    int32
 	message *byte
+}
+
+// gTypeQuery matches GLib's 64-bit GTypeQuery struct layout (24 bytes on LP64 Linux).
+type gTypeQuery struct {
+	_            structs.HostLayout
+	gType        uintptr
+	typeName     *byte
+	classSize    uint32
+	instanceSize uint32
 }
 
 // webkitColor matches WPE WebKit's WebKitColor struct layout (4 float64s).
@@ -115,11 +125,16 @@ const (
 	wpeViewClassOffsetRenderBuffer      uintptr = 144
 	wpeViewClassOffsetSetCursorFromName uintptr = 168
 
-	// DRM fourcc values for RGBA/BGRA DMA-BUF export.
-	drmFormatARGB8888 uint32 = 0x34325241 // 'AR24' -> little-endian BGRA8
-	drmFormatXRGB8888 uint32 = 0x34325258 // 'XR24' -> little-endian BGRX8
-	drmFormatABGR8888 uint32 = 0x34324241 // 'AB24' -> little-endian RGBA8
-	drmFormatXBGR8888 uint32 = 0x34324258 // 'XB24' -> little-endian RGBX8
+	// Verified LP64 struct offsets in WebKitInputMethodContextClass (sizeof(GObjectClass)==136).
+	webkitIMClassOffsetGetPreedit uintptr = 184
+	webkitIMClassOffsetReset      uintptr = 232
+
+	// DRM fourcc values and invalid modifier sentinel for DMA-BUF export.
+	drmFormatARGB8888   uint32 = 0x34325241 // 'AR24' -> little-endian BGRA8
+	drmFormatXRGB8888   uint32 = 0x34325258 // 'XR24' -> little-endian BGRX8
+	drmFormatABGR8888   uint32 = 0x34324241 // 'AB24' -> little-endian RGBA8
+	drmFormatXBGR8888   uint32 = 0x34324258 // 'XB24' -> little-endian RGBX8
+	drmFormatModInvalid uint64 = 0x00ffffffffffffff
 )
 
 // Resolved C symbol addresses populated once via purego.Dlsym inside wpeOnce.Do.
@@ -139,19 +154,26 @@ var (
 	symGQuarkFromString       uintptr
 	symGMalloc                uintptr
 	symGFree                  uintptr
+	symGStrdup                uintptr
+	symGListAppend            uintptr
 
 	// GObject
-	symGObjectNewWithProperties uintptr
-	symGObjectRef               uintptr
-	symGObjectUnref             uintptr
-	symGValueInit               uintptr
-	symGValueSetObject          uintptr
-	symGValueSetEnum            uintptr
-	symGValueUnset              uintptr
-	symGSignalConnectData       uintptr
-	symGSignalHandlerDisconnect uintptr
-	symGTypeCheckInstanceIsA    uintptr
-	symGTypeClassRef            uintptr
+	symGObjectNewWithProperties  uintptr
+	symGObjectRef                uintptr
+	symGObjectUnref              uintptr
+	symGValueInit                uintptr
+	symGValueSetObject           uintptr
+	symGValueSetEnum             uintptr
+	symGValueSetString           uintptr
+	symGValueUnset               uintptr
+	symGSignalConnectData        uintptr
+	symGSignalHandlerDisconnect  uintptr
+	symGSignalLookup             uintptr
+	symGSignalEmitv              uintptr
+	symGTypeCheckInstanceIsA     uintptr
+	symGTypeClassRef             uintptr
+	symGTypeQuery                uintptr
+	symGTypeRegisterStaticSimple uintptr
 
 	// GIO
 	symGCancellableNew               uintptr
@@ -226,6 +248,11 @@ var (
 	symWebKitWebViewSetIsMuted                    uintptr
 	symWebKitWebViewToggleInspector               uintptr
 	symWebKitWebViewExecEditingCmdWithArg         uintptr
+	symWebKitWebViewTerminateWebProcess           uintptr
+	symWebKitWebViewSetInputMethodContext         uintptr
+	symWebKitInputMethodContextGetType            uintptr
+	symWebKitInputMethodUnderlineNew              uintptr
+	symWebKitInputMethodUnderlineSetColor         uintptr
 	symWebKitWebViewEvaluateJS                    uintptr
 	symWebKitWebViewCallAsyncJSFunc               uintptr
 	symWebKitWebViewCallAsyncJSFuncFinish         uintptr
@@ -325,6 +352,10 @@ var (
 	gMalloc func(n uintptr) *byte
 	//c0:fn symGFree
 	gFree func(ptr unsafe.Pointer)
+	//c0:fn symGStrdup
+	gStrdup func(s *byte) *byte
+	//c0:fn symGListAppend
+	gListAppend func(list, data uintptr) uintptr
 
 	// GObject leaf calls
 
@@ -334,8 +365,14 @@ var (
 	gValueInit func(v *gValue, gtype uintptr) uintptr
 	//c0:fn symGValueSetEnum
 	gValueSetEnum func(v *gValue, val int32)
+	//c0:fn symGValueSetString
+	gValueSetString func(v *gValue, s *byte)
+	//c0:fn symGSignalLookup
+	gSignalLookup func(name *byte, itype uintptr) uint32
 	//c0:fn symGTypeCheckInstanceIsA
 	gTypeCheckInstanceIsA func(inst, ifaceType uintptr) int32
+	//c0:fn symGTypeQuery
+	gTypeQueryFn func(gtype uintptr, query *gTypeQuery)
 
 	// libsoup-3.0 leaf calls
 
@@ -393,6 +430,12 @@ var (
 	webkitGetMicroVersion func() uint32
 	//c0:fn symWebKitWebViewGetType
 	webkitWebViewGetType func() uintptr
+	//c0:fn symWebKitInputMethodContextGetType
+	webkitInputMethodContextGetType func() uintptr
+	//c0:fn symWebKitInputMethodUnderlineNew
+	webkitInputMethodUnderlineNew func(startOffset, endOffset uint32) uintptr
+	//c0:fn symWebKitInputMethodUnderlineSetColor
+	webkitInputMethodUnderlineSetColor func(underline uintptr, color *webkitColor)
 	//c0:fn symWebKitWebViewGetWPEView
 	webkitWebViewGetWPEView func(wv uintptr) uintptr
 	//c0:fn symWebKitWebViewCanGoBack
@@ -503,8 +546,12 @@ var (
 	gSignalConnectData func(inst uintptr, sig *byte, handler, data, destroy uintptr, flags int32) uintptr
 	//c0:fn symGSignalHandlerDisconnect
 	gSignalHandlerDisconnect func(inst, handlerID uintptr)
+	//c0:fn symGSignalEmitv
+	gSignalEmitv func(instanceAndParams *gValue, signalID, detail uint32, returnValue *gValue)
 	//c0:fn symGTypeClassRef
 	gTypeClassRef func(gtype uintptr) unsafe.Pointer
+	//c0:fn symGTypeRegisterStaticSimple
+	gTypeRegisterStaticSimple func(parentType uintptr, typeName *byte, classSize uint32, classInit uintptr, instSize uint32, instInit uintptr, flags int32) uintptr
 
 	// GIO reentrant calls
 
@@ -589,6 +636,10 @@ var (
 	webkitWebViewToggleInspector func(wv uintptr)
 	//c0:fn symWebKitWebViewExecEditingCmdWithArg
 	webkitWebViewExecEditingCmdWithArg func(wv uintptr, cmd, arg *byte)
+	//c0:fn symWebKitWebViewTerminateWebProcess
+	webkitWebViewTerminateWebProcess func(wv uintptr)
+	//c0:fn symWebKitWebViewSetInputMethodContext
+	webkitWebViewSetInputMethodContext func(wv, imCtx uintptr)
 	//c0:fn symWebKitWebViewEvaluateJS
 	webkitWebViewEvaluateJS func(wv uintptr, script *byte, length int64, worldName, sourceURI *byte, cancellable, cb, userData uintptr)
 	//c0:fn symWebKitWebViewCallAsyncJSFunc
@@ -683,6 +734,7 @@ type wpeLib struct {
 	minor        uint32
 	micro        uint32
 	hasPlatform  bool
+	hasIMContext bool
 	hasFDO       bool
 	hasEGLRead   bool
 }
@@ -705,27 +757,73 @@ func multiarchDir() string {
 }
 
 func candidateWPEPaths() []string {
+	exePath, _ := os.Executable()
+	if exePath != "" {
+		if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
+			exePath = resolved
+		}
+	}
+	home, _ := os.UserHomeDir()
+	return candidateWPEPathsFor(os.Getenv("ETCH_WPE_LIB_DIR"), exePath, home, multiarchDir())
+}
+
+// candidateWPEPathsFor builds the ordered WPE WebKit shared library search list:
+//  1. ETCH_WPE_LIB_DIR (explicit user/CI override)
+//  2. $ORIGIN/wpe, $ORIGIN/wpe/lib, and $ORIGIN/lib/wpe (standalone bundles / AppImages)
+//  3. $HOME/.local/wpe/lib and user-prefix root multiarch dir
+//  4. Standard dynamic linker search paths (LD_LIBRARY_PATH / ld.so.cache) and system dirs
+func candidateWPEPathsFor(envDir, exePath, homeDir, archDir string) []string {
 	var out []string
+	seen := make(map[string]struct{}, 24)
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		if _, dup := seen[p]; dup {
+			return
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
 	addDir := func(dir string) {
+		dir = strings.TrimSpace(dir)
 		if dir == "" {
 			return
 		}
-		out = append(out,
-			filepath.Join(dir, "libWPEWebKit-2.0.so.1"),
-			filepath.Join(dir, "libWPEWebKit-2.0.so"),
-		)
+		clean := filepath.Clean(dir)
+		add(filepath.Join(clean, "libWPEWebKit-2.0.so.1"))
+		add(filepath.Join(clean, "libWPEWebKit-2.0.so"))
 	}
-	if envDir := os.Getenv("ETCH_WPE_LIB_DIR"); envDir != "" {
+
+	// 1. Explicit override via ETCH_WPE_LIB_DIR.
+	if envDir != "" {
 		addDir(envDir)
 	}
-	// Standard dynamic linker search paths (respects LD_LIBRARY_PATH and ld.so.cache).
-	out = append(out, "libWPEWebKit-2.0.so.1", "libWPEWebKit-2.0.so")
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		addDir(filepath.Join(home, ".local", "wpe", "lib"))
-		addDir(filepath.Join(home, ".local", "wpe", "root", "usr", "lib", multiarchDir()))
+
+	// 2. Bundle-relative ($ORIGIN/wpe & $ORIGIN/lib/wpe) for zero-config AppImages/bundles.
+	if exePath = strings.TrimSpace(exePath); exePath != "" {
+		exeDir := filepath.Dir(filepath.Clean(exePath))
+		if exeDir != "" && exeDir != "." {
+			addDir(filepath.Join(exeDir, "wpe"))
+			addDir(filepath.Join(exeDir, "wpe", "lib"))
+			addDir(filepath.Join(exeDir, "lib", "wpe"))
+		}
 	}
-	archDir := multiarchDir()
-	addDir(filepath.Join("/usr/lib", archDir))
+
+	// 3. Per-user prefix (~/.local/wpe/lib).
+	if homeDir = strings.TrimSpace(homeDir); homeDir != "" {
+		addDir(filepath.Join(homeDir, ".local", "wpe", "lib"))
+		if archDir != "" {
+			addDir(filepath.Join(homeDir, ".local", "wpe", "root", "usr", "lib", archDir))
+		}
+	}
+
+	// 4. Standard dynamic linker search paths (LD_LIBRARY_PATH + ld.so.cache) and system dirs.
+	add("libWPEWebKit-2.0.so.1")
+	add("libWPEWebKit-2.0.so")
+	if archDir != "" {
+		addDir(filepath.Join("/usr/lib", archDir))
+	}
 	addDir("/usr/local/lib")
 	addDir("/usr/lib64")
 	addDir("/usr/lib")
@@ -793,22 +891,32 @@ func initWPELib() (*wpeLib, error) {
 		if !isSystemLibDir(libDir) {
 			l.wpePrefixDir = detectPrefixDir(libDir)
 			if os.Getenv("WEBKIT_EXEC_PATH") == "" {
-				execDir := filepath.Join(libDir, "wpe-webkit-2.0")
-				if st, stErr := os.Stat(execDir); stErr == nil && st.IsDir() {
-					_ = os.Setenv("WEBKIT_EXEC_PATH", execDir)
+				for _, execDir := range []string{
+					filepath.Join(libDir, "wpe-webkit-2.0"),
+					filepath.Join(l.wpePrefixDir, "libexec", "wpe-webkit-2.0"),
+				} {
+					if st, stErr := os.Stat(execDir); stErr == nil && st.IsDir() {
+						_ = os.Setenv("WEBKIT_EXEC_PATH", execDir)
+						break
+					}
 				}
 			}
 			if os.Getenv("WEBKIT_INJECTED_BUNDLE_PATH") == "" {
-				bundleDir := filepath.Join(libDir, "wpe-webkit-2.0", "injected-bundle")
-				if st, stErr := os.Stat(bundleDir); stErr == nil && st.IsDir() {
-					_ = os.Setenv("WEBKIT_INJECTED_BUNDLE_PATH", bundleDir)
+				for _, bundleDir := range []string{
+					filepath.Join(libDir, "wpe-webkit-2.0", "injected-bundle"),
+					filepath.Join(l.wpePrefixDir, "lib", "wpe-webkit-2.0", "injected-bundle"),
+				} {
+					if st, stErr := os.Stat(bundleDir); stErr == nil && st.IsDir() {
+						_ = os.Setenv("WEBKIT_INJECTED_BUNDLE_PATH", bundleDir)
+						break
+					}
 				}
 			}
 		}
 	}
 
 	// Optional companion libs for Soup headers, FDO probe, and EGL/GLES2 readback.
-	if hSoup, _, err := dlopenFirst([]string{"libsoup-3.0.so.0", "libsoup-3.0.so"}, purego.RTLD_NOW|purego.RTLD_GLOBAL); err == nil {
+	if hSoup, _, err := dlopenFirst(companionPaths(wpePath, "libsoup-3.0.so.0", "libsoup-3.0.so"), purego.RTLD_NOW|purego.RTLD_GLOBAL); err == nil {
 		l.handleSoup = hSoup
 	}
 	if hFDO, _, err := dlopenFirst(companionPaths(wpePath, "libWPEBackend-fdo-1.0.so.1", "libWPEBackend-fdo-1.0.so"), purego.RTLD_LAZY|purego.RTLD_LOCAL); err == nil {
@@ -928,6 +1036,8 @@ func (l *wpeLib) resolveSymbols() error {
 	req(&symGQuarkFromString, l.handleGLib, "g_quark_from_string")
 	req(&symGMalloc, l.handleGLib, "g_malloc")
 	req(&symGFree, l.handleGLib, "g_free")
+	req(&symGStrdup, l.handleGLib, "g_strdup")
+	req(&symGListAppend, l.handleGLib, "g_list_append")
 
 	// GObject
 	req(&symGObjectNewWithProperties, l.handleGObj, "g_object_new_with_properties")
@@ -936,11 +1046,16 @@ func (l *wpeLib) resolveSymbols() error {
 	req(&symGValueInit, l.handleGObj, "g_value_init")
 	req(&symGValueSetObject, l.handleGObj, "g_value_set_object")
 	req(&symGValueSetEnum, l.handleGObj, "g_value_set_enum")
+	req(&symGValueSetString, l.handleGObj, "g_value_set_string")
 	req(&symGValueUnset, l.handleGObj, "g_value_unset")
 	req(&symGSignalConnectData, l.handleGObj, "g_signal_connect_data")
 	req(&symGSignalHandlerDisconnect, l.handleGObj, "g_signal_handler_disconnect")
+	req(&symGSignalLookup, l.handleGObj, "g_signal_lookup")
+	req(&symGSignalEmitv, l.handleGObj, "g_signal_emitv")
 	req(&symGTypeCheckInstanceIsA, l.handleGObj, "g_type_check_instance_is_a")
 	req(&symGTypeClassRef, l.handleGObj, "g_type_class_ref")
+	req(&symGTypeQuery, l.handleGObj, "g_type_query")
+	req(&symGTypeRegisterStaticSimple, l.handleGObj, "g_type_register_static_simple")
 
 	// GIO
 	req(&symGCancellableNew, l.handleGIO, "g_cancellable_new")
@@ -979,6 +1094,12 @@ func (l *wpeLib) resolveSymbols() error {
 	req(&symWebKitWebViewSetIsMuted, l.handleWPE, "webkit_web_view_set_is_muted")
 	resolveOptional(&symWebKitWebViewToggleInspector, l.handleWPE, "webkit_web_view_toggle_inspector")
 	resolveOptional(&symWebKitWebViewExecEditingCmdWithArg, l.handleWPE, "webkit_web_view_execute_editing_command_with_argument")
+	resolveOptional(&symWebKitWebViewTerminateWebProcess, l.handleWPE, "webkit_web_view_terminate_web_process")
+	resolveOptional(&symWebKitWebViewSetInputMethodContext, l.handleWPE, "webkit_web_view_set_input_method_context")
+	resolveOptional(&symWebKitInputMethodContextGetType, l.handleWPE, "webkit_input_method_context_get_type")
+	resolveOptional(&symWebKitInputMethodUnderlineNew, l.handleWPE, "webkit_input_method_underline_new")
+	resolveOptional(&symWebKitInputMethodUnderlineSetColor, l.handleWPE, "webkit_input_method_underline_set_color")
+	l.hasIMContext = symWebKitWebViewSetInputMethodContext != 0 && symWebKitInputMethodContextGetType != 0
 	req(&symWebKitWebViewEvaluateJS, l.handleWPE, "webkit_web_view_evaluate_javascript")
 	req(&symWebKitWebViewCallAsyncJSFunc, l.handleWPE, "webkit_web_view_call_async_javascript_function")
 	req(&symWebKitWebViewCallAsyncJSFuncFinish, l.handleWPE, "webkit_web_view_call_async_javascript_function_finish")

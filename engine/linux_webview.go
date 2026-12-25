@@ -320,9 +320,10 @@ type linuxWebView struct {
 	lib *wpeLib
 	rt  *glibRuntime
 
-	opts        protocol.Options
-	cb          protocol.Callbacks
-	allowDMABuf bool
+	opts             protocol.Options
+	cb               protocol.Callbacks
+	allowDMABuf      atomic.Bool
+	lastDMABufFourCC atomic.Uint32
 
 	handleID uintptr
 
@@ -334,6 +335,7 @@ type linuxWebView struct {
 	settings    uintptr
 	policies    uintptr
 	webView     uintptr
+	imCtx       uintptr
 	wpeView     uintptr
 	toplevel    uintptr
 
@@ -371,10 +373,15 @@ type linuxWebView struct {
 	height int
 	scale  float64
 
-	// Pointer state accessed exclusively on the GLib thread.
+	// Pointer & inline IME composition state accessed exclusively on the GLib thread.
 	pointerInside bool
 	lastPtrX      float64
 	lastPtrY      float64
+	imComposing   bool
+	imPreedit     string
+	imCaret       int
+	imSelStart    int
+	imSelEnd      int
 
 	// Frame delivery state.
 	frameMu         sync.Mutex
@@ -432,7 +439,6 @@ func newLinuxWebView(win *etch.Window, opts protocol.Options, cb protocol.Callba
 		rt:            rt,
 		opts:          opts,
 		cb:            cb,
-		allowDMABuf:   win != nil && linux.SupportsDMABuf(),
 		lifeCtx:       lifeCtx,
 		lifeCancel:    lifeCancel,
 		cbCh:          make(chan func(), 128),
@@ -444,6 +450,7 @@ func newLinuxWebView(win *etch.Window, opts protocol.Options, cb protocol.Callba
 		pendingSnaps:  make(map[uintptr]*asyncSnapshotOp),
 		pendingClears: make(map[uintptr]*asyncClearOp),
 	}
+	wv.allowDMABuf.Store(win != nil && linux.SupportsDMABuf())
 	initZoom := opts.Zoom
 	if initZoom == 0 {
 		initZoom = 1.0
@@ -594,6 +601,17 @@ func newLinuxWebView(win *etch.Window, opts protocol.Options, cb protocol.Callba
 		wv.settings = settings
 		wv.policies = policies
 		wv.webView = webView
+
+		// Attach custom WebKitInputMethodContext for inline IME preedit/commit/cancel.
+		if lib.hasIMContext {
+			if imType := ensureWPEIMContextType(); imType != 0 {
+				if imCtx := gObjectNewWithProperties(imType, 0, nil, nil); imCtx != 0 {
+					wv.imCtx = imCtx
+					registerWPEIMContext(imCtx, wv)
+					webkitWebViewSetInputMethodContext(webView, imCtx)
+				}
+			}
+		}
 
 		// 7. Attach WPEView to class-vfunc dispatch table, configure size, and map it headlessly.
 		wpeView := webkitWebViewGetWPEView(webView)
@@ -895,9 +913,16 @@ func (wv *linuxWebView) onCreateWindow(navAct uintptr) {
 }
 
 func (wv *linuxWebView) onWebProcessTerminated(reason int32) {
-	if wv.closed.Load() || wv.cb.OnProcessFailed == nil {
+	if wv.closed.Load() {
 		return
 	}
+	wv.isLoading.Store(false)
+	wv.imComposing = false
+	wv.imPreedit = ""
+	wv.imCaret = 0
+	wv.imSelStart = 0
+	wv.imSelEnd = 0
+
 	var ev protocol.ProcessFailedEvent
 	switch reason {
 	case webkitWebProcessCrashed:
@@ -909,8 +934,57 @@ func (wv *linuxWebView) onWebProcessTerminated(reason int32) {
 	default:
 		ev = protocol.ProcessFailedEvent{Kind: protocol.ProcessFailureUnknown, Reason: fmt.Sprintf("web process terminated (%d)", reason), Recoverable: true}
 	}
-	fn := wv.cb.OnProcessFailed
-	wv.dispatchCallback(func() { fn(ev) })
+
+	// Fail any in-flight EvalResult / CapturePNG operations immediately so
+	// callers never hang waiting on a dead web process.
+	failErr := fmt.Errorf("etch-webview: %s", ev.Reason)
+	wv.pendingMu.Lock()
+	evals := wv.pendingEvals
+	wv.pendingEvals = make(map[uintptr]*asyncEvalOp)
+	snaps := wv.pendingSnaps
+	wv.pendingSnaps = make(map[uintptr]*asyncSnapshotOp)
+	wv.pendingMu.Unlock()
+
+	for id, op := range evals {
+		asyncEvalRegistry.Delete(id)
+		if c := op.cancellable; c != 0 {
+			op.cancellable = 0
+			gCancellableCancel(c)
+			gObjectUnref(c)
+		}
+		op.resolve("", failErr)
+	}
+	for id, op := range snaps {
+		snapshotRegistry.Delete(id)
+		if c := op.cancellable; c != 0 {
+			op.cancellable = 0
+			gCancellableCancel(c)
+			gObjectUnref(c)
+		}
+		op.resolve(nil, failErr)
+	}
+
+	if fn := wv.cb.OnProcessFailed; fn != nil {
+		wv.dispatchCallback(func() { fn(ev) })
+	}
+}
+
+func (wv *linuxWebView) setAllowDMABuf(allow bool) {
+	wv.allowDMABuf.Store(allow)
+}
+
+func (wv *linuxWebView) terminateWebProcessForTest() bool {
+	if wv.closed.Load() || symWebKitWebViewTerminateWebProcess == 0 {
+		return false
+	}
+	var ok bool
+	wv.rt.invokeOnGLib(func() {
+		if !wv.closed.Load() && wv.webView != 0 {
+			webkitWebViewTerminateWebProcess(wv.webView)
+			ok = true
+		}
+	})
+	return ok
 }
 
 func (wv *linuxWebView) onScriptMessage(jscVal uintptr) {
@@ -1745,6 +1819,15 @@ func (wv *linuxWebView) Close() error {
 				etchName := cStringBytes("etch")
 				webkitUserContentManagerUnregisterMsg(wv.ucm, &etchName[0], nil)
 				webkitUserContentManagerRemoveAllScripts(wv.ucm)
+			}
+
+			if wv.imCtx != 0 {
+				if wv.webView != 0 && symWebKitWebViewSetInputMethodContext != 0 {
+					webkitWebViewSetInputMethodContext(wv.webView, 0)
+				}
+				unregisterWPEIMContext(wv.imCtx)
+				gObjectUnref(wv.imCtx)
+				wv.imCtx = 0
 			}
 
 			if wv.wpeView != 0 {

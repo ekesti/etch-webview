@@ -12,11 +12,14 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"ekesti.dev/etch/gfx/gpu"
 	"ekesti.dev/etch/sys/input"
@@ -715,5 +718,407 @@ func TestLinuxWPECreateCloseStressNoLeaks(t *testing.T) {
 	t.Logf("Open FDs: baseline=%d after 6 create/close cycles=%d (delta=%d)", baseFDs, afterFDs, afterFDs-baseFDs)
 	if afterFDs-baseFDs > 16 {
 		t.Fatalf("suspected FD leak: baseline=%d after=%d (delta=%d)", baseFDs, afterFDs, afterFDs-baseFDs)
+	}
+}
+
+func TestLinuxWPEPathDiscoveryAndIMEHelpers(t *testing.T) {
+	t.Parallel()
+
+	paths := candidateWPEPathsFor("/custom/wpe", "/opt/myapp/bin/myapp", "/home/alice", "aarch64-linux-gnu")
+	wantPrefix := []string{
+		"/custom/wpe/libWPEWebKit-2.0.so.1",
+		"/custom/wpe/libWPEWebKit-2.0.so",
+		"/opt/myapp/bin/wpe/libWPEWebKit-2.0.so.1",
+		"/opt/myapp/bin/wpe/libWPEWebKit-2.0.so",
+		"/opt/myapp/bin/wpe/lib/libWPEWebKit-2.0.so.1",
+		"/opt/myapp/bin/wpe/lib/libWPEWebKit-2.0.so",
+		"/opt/myapp/bin/lib/wpe/libWPEWebKit-2.0.so.1",
+		"/opt/myapp/bin/lib/wpe/libWPEWebKit-2.0.so",
+		"/home/alice/.local/wpe/lib/libWPEWebKit-2.0.so.1",
+		"/home/alice/.local/wpe/lib/libWPEWebKit-2.0.so",
+		"/home/alice/.local/wpe/root/usr/lib/aarch64-linux-gnu/libWPEWebKit-2.0.so.1",
+		"/home/alice/.local/wpe/root/usr/lib/aarch64-linux-gnu/libWPEWebKit-2.0.so",
+		"libWPEWebKit-2.0.so.1",
+		"libWPEWebKit-2.0.so",
+		"/usr/lib/aarch64-linux-gnu/libWPEWebKit-2.0.so.1",
+		"/usr/lib/aarch64-linux-gnu/libWPEWebKit-2.0.so",
+	}
+	if len(paths) < len(wantPrefix) {
+		t.Fatalf("candidateWPEPathsFor len = %d, want >= %d (%v)", len(paths), len(wantPrefix), paths)
+	}
+	for i, want := range wantPrefix {
+		if paths[i] != want {
+			t.Fatalf("candidateWPEPathsFor[%d] = %q, want %q (all=%v)", i, paths[i], want, paths)
+		}
+	}
+
+	// Verify deduplication when ETCH_WPE_LIB_DIR matches <exeDir>/wpe.
+	dedup := candidateWPEPathsFor("/opt/app/wpe", "/opt/app/mybin", "", "x86_64-linux-gnu")
+	seen := make(map[string]bool, len(dedup))
+	for _, p := range dedup {
+		if seen[p] {
+			t.Fatalf("duplicate path %q in %v", p, dedup)
+		}
+		seen[p] = true
+	}
+
+	// Verify detectPrefixDir handles both bundle flat (<exeDir>/wpe) and lib (<exeDir>/wpe/lib).
+	if got := detectPrefixDir(filepath.Join("/opt/app", "wpe")); got != "/opt/app/wpe" {
+		t.Fatalf("detectPrefixDir(/opt/app/wpe) = %q, want /opt/app/wpe", got)
+	}
+	if got := detectPrefixDir(filepath.Join("/opt/app", "wpe", "lib")); got != "/opt/app/wpe" {
+		t.Fatalf("detectPrefixDir(/opt/app/wpe/lib) = %q, want /opt/app/wpe", got)
+	}
+
+	// Verify IME rune offset clamping & inverted selection normalization.
+	runeLen, c, s0, s1 := clampCompositionRanges("にほんご", 99, 3, 1)
+	if runeLen != 4 || c != 4 || s0 != 1 || s1 != 3 {
+		t.Fatalf("clampCompositionRanges = (%d,%d,%d,%d), want (4,4,1,3)", runeLen, c, s0, s1)
+	}
+	runeLen, c, s0, s1 = clampCompositionRanges("ab", -5, -2, -1)
+	if runeLen != 2 || c != 0 || s0 != 0 || s1 != 0 {
+		t.Fatalf("clampCompositionRanges(neg) = (%d,%d,%d,%d), want (2,0,0,0)", runeLen, c, s0, s1)
+	}
+}
+
+func TestLinuxWPEIMEComposition(t *testing.T) {
+	requireWPE(t)
+
+	var loadDone atomic.Bool
+	html := `<!doctype html><html><body style="margin:0;padding:0;">
+<input id="ime" type="text" style="position:fixed;left:0;top:0;width:240px;height:40px;" />
+<script>
+window.__imeEvents = [];
+const inp = document.getElementById("ime");
+["compositionstart", "compositionupdate", "compositionend", "input"].forEach(function(t) {
+	inp.addEventListener(t, function(e) {
+		window.__imeEvents.push({type: t, data: e.data || "", value: inp.value});
+	});
+});
+</script>
+</body></html>`
+
+	be, err := NewHeadless(protocol.Options{
+		HTML:      html,
+		BaseURL:   "https://ime.local/",
+		Ephemeral: true,
+	}, protocol.Callbacks{
+		OnLoadChanged: func(ev protocol.LoadEvent) {
+			if ev.State == protocol.LoadFinished {
+				loadDone.Store(true)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewHeadless: %v", err)
+	}
+	defer be.Close()
+
+	tb := be.(TextureBackend)
+	cb, ok := be.(CompositionBackend)
+	if !ok {
+		t.Fatal("Linux WPE backend does not implement CompositionBackend")
+	}
+	tb.Resize(300, 120, 1.0)
+	waitUntil(t, 10*time.Second, "IME page loaded", loadDone.Load)
+	waitUntil(t, 10*time.Second, "IME first frame", func() bool {
+		if f, ok := tb.ConsumeFrame(); ok {
+			f.Release()
+			return true
+		}
+		return false
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Focus the input element via real pointer click + focus.
+	tb.OnFocus(true)
+	tb.OnPointerMove(40, 20, 0, 0)
+	tb.OnPointerDown(40, 20, input.ButtonPrimary, 1, 0)
+	tb.OnPointerUp(40, 20, input.ButtonPrimary, 0)
+	waitUntil(t, 5*time.Second, "IME input focused", func() bool {
+		v, err := be.EvalResult(ctx, `document.activeElement && document.activeElement.id`)
+		return err == nil && v == `"ime"`
+	})
+
+	// 1. Preedit start + update -> verify compositionstart & compositionupdate fire.
+	cb.OnComposition("ni", 2, 0, 2)
+	cb.OnComposition("nihao", 5, 0, 5)
+	waitUntil(t, 5*time.Second, "preedit update nihao in DOM", func() bool {
+		v, err := be.EvalResult(ctx, `({
+			val: document.getElementById("ime").value,
+			started: window.__imeEvents.some(e => e.type === "compositionstart"),
+			updated: window.__imeEvents.some(e => e.type === "compositionupdate" && e.data === "nihao")
+		})`)
+		return err == nil && strings.Contains(v, `"val":"nihao"`) &&
+			strings.Contains(v, `"started":true`) && strings.Contains(v, `"updated":true`)
+	})
+
+	// 2. Commit via OnTextInput -> verify compositionend fires and final CJK text commits.
+	tb.OnTextInput("你好")
+	waitUntil(t, 5*time.Second, "committed 你好 in DOM", func() bool {
+		v, err := be.EvalResult(ctx, `({
+			val: document.getElementById("ime").value,
+			ended: window.__imeEvents.some(e => e.type === "compositionend")
+		})`)
+		return err == nil && strings.Contains(v, `"val":"你好"`) && strings.Contains(v, `"ended":true`)
+	})
+
+	// 3. Multi-byte preedit + ClearComposition cancel -> preedit must NOT remain committed.
+	cb.OnComposition("にほん", 2, 0, 2)
+	waitUntil(t, 5*time.Second, "second preedit にほん visible", func() bool {
+		v, err := be.EvalResult(ctx, `document.getElementById("ime").value`)
+		return err == nil && strings.Contains(v, "にほん")
+	})
+	cb.ClearComposition()
+	waitUntil(t, 5*time.Second, "ClearComposition reverted value to 你好", func() bool {
+		v, err := be.EvalResult(ctx, `document.getElementById("ime").value`)
+		return err == nil && v == `"你好"`
+	})
+
+	// 4. Empty OnComposition("") also cancels cleanly.
+	cb.OnComposition("cancelme", 8, 0, 8)
+	waitUntil(t, 5*time.Second, "third preedit visible", func() bool {
+		v, err := be.EvalResult(ctx, `document.getElementById("ime").value`)
+		return err == nil && strings.Contains(v, "cancelme")
+	})
+	cb.OnComposition("", 0, 0, 0)
+	waitUntil(t, 5*time.Second, "OnComposition('') reverted value to 你好", func() bool {
+		v, err := be.EvalResult(ctx, `document.getElementById("ime").value`)
+		return err == nil && v == `"你好"`
+	})
+	t.Log("Linux WPE inline IME preedit + commit + ClearComposition verified headlessly")
+}
+
+func TestLinuxWPEDMABufZeroCopyAndFallback(t *testing.T) {
+	requireWPE(t)
+
+	// Warm up shared GLib runtime before measuring FD baseline.
+	warm, err := NewHeadless(protocol.Options{HTML: "<body>warm</body>", Ephemeral: true}, protocol.Callbacks{})
+	if err != nil {
+		t.Fatalf("warmup NewHeadless: %v", err)
+	}
+	_ = warm.Close()
+	time.Sleep(150 * time.Millisecond)
+	baseFDs := countOpenFDs(t)
+
+	var loadDone atomic.Bool
+	be, err := NewHeadless(protocol.Options{
+		HTML:      `<!doctype html><html><body style="margin:0;padding:0;width:100vw;height:100vh;background:#20aa40;"></body></html>`,
+		BaseURL:   "https://dmabuf.local/",
+		Ephemeral: true,
+	}, protocol.Callbacks{
+		OnLoadChanged: func(ev protocol.LoadEvent) {
+			if ev.State == protocol.LoadFinished {
+				loadDone.Store(true)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewHeadless: %v", err)
+	}
+	defer be.Close()
+
+	wv := be.(*linuxWebView)
+	tb := be.(TextureBackend)
+
+	// Enable zero-copy DMA-BUF export explicitly in headless mode to verify
+	// WPEBufferDMABuf -> gpu.ExternalTextureDesc{Kind: ExternalHandleDMABuf} + OnRelease fencing.
+	wv.setAllowDMABuf(true)
+	tb.Resize(192, 128, 1.0)
+	waitUntil(t, 10*time.Second, "DMA-BUF test page loaded", loadDone.Load)
+
+	var dmabufFrame TextureFrame
+	var sawDMABuf bool
+	waitUntil(t, 10*time.Second, "192x128 DMA-BUF external texture frame", func() bool {
+		f, ok := tb.ConsumeFrame()
+		if !ok {
+			return false
+		}
+		if f.Kind == TextureFrameExternal && f.Desc.Kind == gpu.ExternalHandleDMABuf && f.Desc.Width == 192 && f.Desc.Height == 128 {
+			dmabufFrame = f
+			sawDMABuf = true
+			return true
+		}
+		f.Release()
+		return false
+	})
+	if !sawDMABuf {
+		t.Fatal("expected zero-copy TextureFrameExternal (ExternalHandleDMABuf) frame")
+	}
+
+	desc := dmabufFrame.Desc
+	if desc.PlaneCount != 1 {
+		dmabufFrame.Release()
+		t.Fatalf("DMA-BUF PlaneCount = %d, want 1", desc.PlaneCount)
+	}
+	if desc.Strides[0] < uint32(desc.Width*4) {
+		dmabufFrame.Release()
+		t.Fatalf("DMA-BUF stride[0] = %d, want >= %d", desc.Strides[0], desc.Width*4)
+	}
+	if desc.Format != gpu.TexFormatBGRA8Premul && desc.Format != gpu.TexFormatRGBA8Premul {
+		dmabufFrame.Release()
+		t.Fatalf("DMA-BUF Format = %v, want BGRA8Premul or RGBA8Premul", desc.Format)
+	}
+	if desc.BackendHint != gpu.BackendVulkan {
+		dmabufFrame.Release()
+		t.Fatalf("DMA-BUF BackendHint = %v, want BackendVulkan", desc.BackendHint)
+	}
+	if desc.FD < 0 {
+		dmabufFrame.Release()
+		t.Fatalf("DMA-BUF FD = %d, want >= 0", desc.FD)
+	}
+	fdFlags, err := unix.FcntlInt(uintptr(desc.FD), unix.F_GETFD, 0)
+	if err != nil {
+		dmabufFrame.Release()
+		t.Fatalf("DMA-BUF FD %d is not a valid open descriptor: %v", desc.FD, err)
+	}
+	if fdFlags&unix.FD_CLOEXEC == 0 {
+		dmabufFrame.Release()
+		t.Fatalf("DMA-BUF FD %d missing FD_CLOEXEC flag", desc.FD)
+	}
+	fourcc := wv.lastDMABufFourCC.Load()
+	if fourcc == 0 {
+		dmabufFrame.Release()
+		t.Fatal("lastDMABufFourCC == 0, want valid DRM fourcc")
+	}
+	t.Logf("Zero-copy DMA-BUF frame verified: %dx%d fd=%d stride=%d offset=%d fourcc=0x%08x hasMod=%v mod=0x%x fmt=%v",
+		desc.Width, desc.Height, desc.FD, desc.Strides[0], desc.Offsets[0], fourcc, desc.HasDRMModifier, desc.DRMModifier, desc.Format)
+
+	// Releasing the frame must close the dup'd DMA-BUF FD synchronously and be idempotent.
+	exportedFD := desc.FD
+	dmabufFrame.Release()
+	dmabufFrame.Release()
+	if _, err := unix.FcntlInt(uintptr(exportedFD), unix.F_GETFD, 0); !errors.Is(err, unix.EBADF) {
+		t.Fatalf("DMA-BUF FD %d still open after Release() (err=%v, want EBADF)", exportedFD, err)
+	}
+
+	// Switch back to CPU pixel fallback and verify automatic CPU readback still works seamlessly.
+	wv.setAllowDMABuf(false)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := be.EvalResult(ctx, `document.body.style.background = "#ee1020"; true`); err != nil {
+		t.Fatalf("EvalResult repaint: %v", err)
+	}
+	waitUntil(t, 10*time.Second, "CPU pixel fallback red frame", func() bool {
+		f, ok := tb.ConsumeFrame()
+		if !ok {
+			return false
+		}
+		defer f.Release()
+		if f.Kind != TextureFramePixels || f.Width != 192 || f.Height != 128 {
+			return false
+		}
+		r, g, b := sampleFrameRGB(f, 96, 64)
+		return r > 200 && g < 60 && b < 60
+	})
+
+	if err := be.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	time.Sleep(250 * time.Millisecond)
+	afterFDs := countOpenFDs(t)
+	t.Logf("DMA-BUF + fallback FD delta: baseline=%d after=%d (delta=%d)", baseFDs, afterFDs, afterFDs-baseFDs)
+	if afterFDs-baseFDs > 12 {
+		t.Fatalf("suspected FD leak after DMA-BUF zero-copy test: baseline=%d after=%d", baseFDs, afterFDs)
+	}
+}
+
+func TestLinuxWPEProcessFailedResilienceAndRecovery(t *testing.T) {
+	requireWPE(t)
+
+	loadCh := make(chan string, 8)
+	failCh := make(chan protocol.ProcessFailedEvent, 4)
+
+	be, err := NewHeadless(protocol.Options{
+		HTML:      `<!doctype html><html><head><title>PreKill</title></head><body>ok</body></html>`,
+		BaseURL:   "https://proc.local/",
+		Ephemeral: true,
+	}, protocol.Callbacks{
+		OnLoadChanged: func(ev protocol.LoadEvent) {
+			if ev.State == protocol.LoadFinished {
+				select {
+				case loadCh <- ev.URL:
+				default:
+				}
+			}
+		},
+		OnProcessFailed: func(ev protocol.ProcessFailedEvent) {
+			select {
+			case failCh <- ev:
+			default:
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewHeadless: %v", err)
+	}
+	defer be.Close()
+
+	select {
+	case <-loadCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for initial page load")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if v, err := be.EvalResult(ctx, "2 + 3"); err != nil || v != "5" {
+		t.Fatalf("pre-kill EvalResult = (%q, %v), want (\"5\", nil)", v, err)
+	}
+
+	// Start an in-flight never-resolving EvalResult, then terminate WPEWebProcess.
+	wv := be.(*linuxWebView)
+	evalErrCh := make(chan error, 1)
+	go func() {
+		_, err := be.EvalResult(ctx, `new Promise(() => {})`)
+		evalErrCh <- err
+	}()
+	waitUntil(t, 3*time.Second, "in-flight EvalResult registered", func() bool {
+		wv.pendingMu.Lock()
+		defer wv.pendingMu.Unlock()
+		return len(wv.pendingEvals) > 0
+	})
+	time.Sleep(50 * time.Millisecond)
+
+	if !wv.terminateWebProcessForTest() {
+		t.Skip("webkit_web_view_terminate_web_process unavailable in this WPE WebKit build")
+	}
+
+	select {
+	case ev := <-failCh:
+		if ev.Kind != protocol.ProcessFailureKilled || !ev.Recoverable {
+			t.Fatalf("OnProcessFailed = %+v, want Kind=killed Recoverable=true", ev)
+		}
+		t.Logf("Linux WPE OnProcessFailed fired cleanly: %+v", ev)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for OnProcessFailed after web process termination")
+	}
+
+	select {
+	case err := <-evalErrCh:
+		if err == nil {
+			t.Fatal("in-flight EvalResult succeeded across web process termination, want error")
+		}
+		t.Logf("In-flight EvalResult failed cleanly on termination: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight EvalResult hung after web process termination")
+	}
+
+	// Recover via LoadHTML and verify JS execution works again.
+	for len(loadCh) > 0 {
+		<-loadCh
+	}
+	if err := be.LoadHTML(`<!doctype html><html><head><title>RecoveredWPE</title></head><body>ok</body></html>`, "https://proc.local/recovered"); err != nil {
+		t.Fatalf("LoadHTML recovery: %v", err)
+	}
+	select {
+	case <-loadCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for recovery page load")
+	}
+	if v, err := be.EvalResult(ctx, "6 * 7"); err != nil || v != "42" {
+		t.Fatalf("post-recovery EvalResult = (%q, %v), want (\"42\", nil)", v, err)
 	}
 }

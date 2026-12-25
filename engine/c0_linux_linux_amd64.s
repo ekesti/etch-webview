@@ -53,6 +53,52 @@ TEXT  _c0_cb_wpeGLibInvokeCB<>(SB), NOSPLIT|NOFRAME, $0
 	ADDQ $24, SP
 	RET
 
+GLOBL ·_c0_cb_wpeIMClassInitCB_abi0(SB), NOPTR|RODATA, $8
+DATA  ·_c0_cb_wpeIMClassInitCB_abi0(SB)/8, $_c0_cb_wpeIMClassInitCB<>(SB)
+TEXT  _c0_cb_wpeIMClassInitCB<>(SB), NOSPLIT|NOFRAME, $0
+	SUBQ $24, SP
+	MOVQ DI, 0(SP)
+	MOVQ SI, 8(SP)
+	MOVQ ·_c0_cb_wpeIMClassInitCB_call(SB), DI
+	MOVQ (DI), DI
+	MOVQ SP, SI
+	XORL DX, DX
+	XORL CX, CX
+	CALL crosscall2(SB)
+	ADDQ $24, SP
+	RET
+
+GLOBL ·_c0_cb_wpeIMGetPreeditCB_abi0(SB), NOPTR|RODATA, $8
+DATA  ·_c0_cb_wpeIMGetPreeditCB_abi0(SB)/8, $_c0_cb_wpeIMGetPreeditCB<>(SB)
+TEXT  _c0_cb_wpeIMGetPreeditCB<>(SB), NOSPLIT|NOFRAME, $0
+	SUBQ $40, SP
+	MOVQ DI, 0(SP)
+	MOVQ SI, 8(SP)
+	MOVQ DX, 16(SP)
+	MOVQ CX, 24(SP)
+	MOVQ ·_c0_cb_wpeIMGetPreeditCB_call(SB), DI
+	MOVQ (DI), DI
+	MOVQ SP, SI
+	XORL DX, DX
+	XORL CX, CX
+	CALL crosscall2(SB)
+	ADDQ $40, SP
+	RET
+
+GLOBL ·_c0_cb_wpeIMResetCB_abi0(SB), NOPTR|RODATA, $8
+DATA  ·_c0_cb_wpeIMResetCB_abi0(SB)/8, $_c0_cb_wpeIMResetCB<>(SB)
+TEXT  _c0_cb_wpeIMResetCB<>(SB), NOSPLIT|NOFRAME, $0
+	SUBQ $24, SP
+	MOVQ DI, 0(SP)
+	MOVQ ·_c0_cb_wpeIMResetCB_call(SB), DI
+	MOVQ (DI), DI
+	MOVQ SP, SI
+	XORL DX, DX
+	XORL CX, CX
+	CALL crosscall2(SB)
+	ADDQ $24, SP
+	RET
+
 GLOBL ·_c0_cb_wpeLoadChangedCB_abi0(SB), NOPTR|RODATA, $8
 DATA  ·_c0_cb_wpeLoadChangedCB_abi0(SB)/8, $_c0_cb_wpeLoadChangedCB<>(SB)
 TEXT  _c0_cb_wpeLoadChangedCB<>(SB), NOSPLIT|NOFRAME, $0

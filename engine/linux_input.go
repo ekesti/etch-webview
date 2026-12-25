@@ -3,10 +3,266 @@
 package engine
 
 import (
+	"sync"
 	"time"
+	"unicode/utf8"
+	"unsafe"
 
 	"ekesti.dev/etch/sys/input"
 )
+
+// Compile-time assertion that linuxWebView implements CompositionBackend.
+var _ CompositionBackend = (*linuxWebView)(nil)
+
+// Custom WebKitInputMethodContext subclass ("EtchWPEIMContext") bridging
+// Etch's inline IME preedit/commit/cancel callbacks directly into WPE WebKit's
+// native DOM composition pipeline (compositionstart/compositionupdate/compositionend).
+var (
+	wpeIMTypeOnce sync.Once
+	wpeIMType     uintptr
+	wpeIMSignals  struct {
+		preeditStarted  uint32
+		preeditChanged  uint32
+		preeditFinished uint32
+		committed       uint32
+	}
+
+	wpeIMContextsMu sync.RWMutex
+	wpeIMContexts   = make(map[uintptr]*linuxWebView)
+)
+
+//c0:callback conv=c target=wpeIMClassInitCBImpl targets=linux/amd64,linux/arm64
+type wpeIMClassInitCB func(klass, classData uintptr) //nolint:unused // consumed by c0 codegen
+
+//c0:callback conv=c target=wpeIMGetPreeditCBImpl targets=linux/amd64,linux/arm64
+type wpeIMGetPreeditCB func(ctx uintptr, textOut **byte, underlinesOut *uintptr, cursorOffsetOut *uint32) //nolint:unused // consumed by c0 codegen
+
+//c0:callback conv=c target=wpeIMResetCBImpl targets=linux/amd64,linux/arm64
+type wpeIMResetCB func(ctx uintptr) //nolint:unused // consumed by c0 codegen
+
+func wpeIMClassInitCBImpl(klass, _ uintptr) {
+	if klass == 0 {
+		return
+	}
+	base := *(*unsafe.Pointer)(unsafe.Pointer(&klass))
+	*(*uintptr)(unsafe.Add(base, webkitIMClassOffsetGetPreedit)) = wpeIMGetPreeditCBAddr()
+	*(*uintptr)(unsafe.Add(base, webkitIMClassOffsetReset)) = wpeIMResetCBAddr()
+}
+
+func wpeIMGetPreeditCBImpl(ctx uintptr, textOut **byte, underlinesOut *uintptr, cursorOffsetOut *uint32) {
+	wv, ok := lookupWPEIMContext(ctx)
+	var (
+		preedit  string
+		caret    int
+		selStart int
+		selEnd   int
+	)
+	if ok {
+		preedit = wv.imPreedit
+		caret = wv.imCaret
+		selStart = wv.imSelStart
+		selEnd = wv.imSelEnd
+	}
+	if textOut != nil {
+		cBytes := cStringBytes(preedit)
+		*textOut = gStrdup(&cBytes[0])
+	}
+	runeLen := utf8.RuneCountInString(preedit)
+	if underlinesOut != nil {
+		var list uintptr
+		if runeLen > 0 && symWebKitInputMethodUnderlineNew != 0 {
+			uFull := webkitInputMethodUnderlineNew(0, uint32(runeLen))
+			if uFull != 0 {
+				list = gListAppend(list, uFull)
+			}
+			if selEnd > selStart && !(selStart == 0 && selEnd == runeLen) {
+				uSel := webkitInputMethodUnderlineNew(uint32(selStart), uint32(selEnd))
+				if uSel != 0 {
+					if symWebKitInputMethodUnderlineSetColor != 0 {
+						col := webkitColor{red: 0.12, green: 0.45, blue: 0.95, alpha: 1.0}
+						webkitInputMethodUnderlineSetColor(uSel, &col)
+					}
+					list = gListAppend(list, uSel)
+				}
+			}
+		}
+		*underlinesOut = list
+	}
+	if cursorOffsetOut != nil {
+		if caret < 0 {
+			caret = 0
+		} else if caret > runeLen {
+			caret = runeLen
+		}
+		*cursorOffsetOut = uint32(caret)
+	}
+}
+
+func wpeIMResetCBImpl(ctx uintptr) {
+	if wv, ok := lookupWPEIMContext(ctx); ok {
+		wv.imComposing = false
+		wv.imPreedit = ""
+		wv.imCaret = 0
+		wv.imSelStart = 0
+		wv.imSelEnd = 0
+	}
+}
+
+func registerWPEIMContext(imCtx uintptr, wv *linuxWebView) {
+	if imCtx == 0 || wv == nil {
+		return
+	}
+	wpeIMContextsMu.Lock()
+	wpeIMContexts[imCtx] = wv
+	wpeIMContextsMu.Unlock()
+}
+
+func unregisterWPEIMContext(imCtx uintptr) {
+	if imCtx == 0 {
+		return
+	}
+	wpeIMContextsMu.Lock()
+	delete(wpeIMContexts, imCtx)
+	wpeIMContextsMu.Unlock()
+}
+
+func lookupWPEIMContext(imCtx uintptr) (*linuxWebView, bool) {
+	wpeIMContextsMu.RLock()
+	wv, ok := wpeIMContexts[imCtx]
+	wpeIMContextsMu.RUnlock()
+	return wv, ok
+}
+
+// ensureWPEIMContextType registers the process-global EtchWPEIMContext GType
+// once on the GLib thread.
+func ensureWPEIMContextType() uintptr {
+	wpeIMTypeOnce.Do(func() {
+		if symWebKitInputMethodContextGetType == 0 {
+			return
+		}
+		parentType := webkitInputMethodContextGetType()
+		if parentType == 0 {
+			return
+		}
+		var q gTypeQuery
+		gTypeQueryFn(parentType, &q)
+		if q.classSize == 0 || q.instanceSize == 0 {
+			return
+		}
+		nameB := cStringBytes("EtchWPEIMContext")
+		t := gTypeRegisterStaticSimple(parentType, &nameB[0], q.classSize, wpeIMClassInitCBAddr(), q.instanceSize, 0, 0)
+		if t == 0 {
+			return
+		}
+		sStart := cStringBytes("preedit-started")
+		sChange := cStringBytes("preedit-changed")
+		sFinish := cStringBytes("preedit-finished")
+		sCommit := cStringBytes("committed")
+		wpeIMSignals.preeditStarted = gSignalLookup(&sStart[0], parentType)
+		wpeIMSignals.preeditChanged = gSignalLookup(&sChange[0], parentType)
+		wpeIMSignals.preeditFinished = gSignalLookup(&sFinish[0], parentType)
+		wpeIMSignals.committed = gSignalLookup(&sCommit[0], parentType)
+		wpeIMType = t
+	})
+	return wpeIMType
+}
+
+func emitIMSignal0(imCtx uintptr, sigID uint32) {
+	if imCtx == 0 || sigID == 0 {
+		return
+	}
+	var vals [1]gValue
+	gValueInit(&vals[0], gTypeObject)
+	gValueSetObject(&vals[0], imCtx)
+	gSignalEmitv(&vals[0], sigID, 0, nil)
+	gValueUnset(&vals[0])
+}
+
+func emitIMCommitted(imCtx uintptr, sigID uint32, text string) {
+	if imCtx == 0 || sigID == 0 {
+		return
+	}
+	cText := cStringBytes(text)
+	var vals [2]gValue
+	gValueInit(&vals[0], gTypeObject)
+	gValueSetObject(&vals[0], imCtx)
+	gValueInit(&vals[1], gTypeString)
+	gValueSetString(&vals[1], &cText[0])
+	gSignalEmitv(&vals[0], sigID, 0, nil)
+	gValueUnset(&vals[1])
+	gValueUnset(&vals[0])
+}
+
+func clampCompositionRanges(text string, caret, selStart, selEnd int) (runeLen, c, s0, s1 int) {
+	runeLen = utf8.RuneCountInString(text)
+	clamp := func(v int) int {
+		if v < 0 {
+			return 0
+		}
+		if v > runeLen {
+			return runeLen
+		}
+		return v
+	}
+	c = clamp(caret)
+	s0 = clamp(selStart)
+	s1 = clamp(selEnd)
+	if s1 < s0 {
+		s0, s1 = s1, s0
+	}
+	return runeLen, c, s0, s1
+}
+
+// OnComposition starts or updates inline IME preedit text in the focused DOM
+// editable element via WPE WebKit's WebKitInputMethodContext.
+func (wv *linuxWebView) OnComposition(text string, caret, selStart, selEnd int) {
+	if wv.closed.Load() {
+		return
+	}
+	if text == "" {
+		wv.ClearComposition()
+		return
+	}
+	_, c, s0, s1 := clampCompositionRanges(text, caret, selStart, selEnd)
+	wv.rt.postOnGLib(func() {
+		if wv.closed.Load() || wv.imCtx == 0 {
+			return
+		}
+		wv.imPreedit = text
+		wv.imCaret = c
+		wv.imSelStart = s0
+		wv.imSelEnd = s1
+		if !wv.imComposing {
+			wv.imComposing = true
+			emitIMSignal0(wv.imCtx, wpeIMSignals.preeditStarted)
+		}
+		emitIMSignal0(wv.imCtx, wpeIMSignals.preeditChanged)
+	})
+}
+
+// ClearComposition cancels any active inline IME preedit composition without
+// committing text.
+func (wv *linuxWebView) ClearComposition() {
+	if wv.closed.Load() {
+		return
+	}
+	wv.rt.postOnGLib(func() {
+		wv.clearCompositionOnGLib()
+	})
+}
+
+func (wv *linuxWebView) clearCompositionOnGLib() {
+	if wv.closed.Load() || wv.imCtx == 0 || !wv.imComposing {
+		return
+	}
+	wv.imPreedit = ""
+	wv.imCaret = 0
+	wv.imSelStart = 0
+	wv.imSelEnd = 0
+	emitIMSignal0(wv.imCtx, wpeIMSignals.preeditChanged)
+	wv.imComposing = false
+	emitIMSignal0(wv.imCtx, wpeIMSignals.preeditFinished)
+}
 
 func wpeEventTimestamp() uint32 {
 	return uint32(time.Now().UnixMilli())
@@ -257,8 +513,10 @@ func (wv *linuxWebView) OnKeyUp(key, physical input.Key, code input.KeyCode, mod
 }
 
 // OnTextInput forwards committed text characters into the focused editable
-// element via WebKit's InsertText editing command (supporting full UTF-8/IME
-// input), falling back to Unicode XKB keyboard events if unavailable.
+// element. When an inline IME composition is active, it commits via
+// WebKitInputMethodContext so DOM compositionend/input events fire natively;
+// otherwise it uses WebKit's InsertText editing command (supporting full UTF-8)
+// or Unicode XKB keyboard events as a fallback.
 func (wv *linuxWebView) OnTextInput(text string) {
 	if wv.closed.Load() || text == "" {
 		return
@@ -266,6 +524,16 @@ func (wv *linuxWebView) OnTextInput(text string) {
 	ts := wpeEventTimestamp()
 	wv.rt.postOnGLib(func() {
 		if wv.closed.Load() {
+			return
+		}
+		if wv.imCtx != 0 && wv.imComposing {
+			wv.imPreedit = ""
+			wv.imCaret = 0
+			wv.imSelStart = 0
+			wv.imSelEnd = 0
+			wv.imComposing = false
+			emitIMCommitted(wv.imCtx, wpeIMSignals.committed, text)
+			emitIMSignal0(wv.imCtx, wpeIMSignals.preeditFinished)
 			return
 		}
 		if wv.webView != 0 && symWebKitWebViewExecEditingCmdWithArg != 0 {
@@ -314,6 +582,7 @@ func (wv *linuxWebView) OnFocus(focused bool) {
 		if focused {
 			wpeViewFocusIn(wv.wpeView)
 		} else {
+			wv.clearCompositionOnGLib()
 			wpeViewFocusOut(wv.wpeView)
 		}
 	})

@@ -46,6 +46,13 @@ func init() {
 		return (*byte)(_c0_f.RetPtr())
 	}
 	gFree = func(ptr unsafe.Pointer) { c0rt.GP1(uintptr(symGFree), uintptr(ptr)); runtime.KeepAlive(ptr) }
+	gStrdup = func(s *byte) *byte {
+		_c0_f := c0rt.Frame{Fn: uintptr(symGStrdup), GP: [8]uintptr{c0rt.Ptr(unsafe.Pointer(s))}}
+		_c0_f.Exec()
+		runtime.KeepAlive(s)
+		return (*byte)(_c0_f.RetPtr())
+	}
+	gListAppend = func(list uintptr, data uintptr) uintptr { return c0rt.GP2(uintptr(symGListAppend), list, data) }
 	gObjectRef = func(obj uintptr) uintptr { return c0rt.GP1(uintptr(symGObjectRef), obj) }
 	gValueInit = func(v *gValue, gtype uintptr) uintptr {
 		_c0_r := c0rt.GP2(uintptr(symGValueInit), uintptr(unsafe.Pointer(v)), gtype)
@@ -56,8 +63,22 @@ func init() {
 		c0rt.GP2(uintptr(symGValueSetEnum), uintptr(unsafe.Pointer(v)), uintptr(val))
 		runtime.KeepAlive(v)
 	}
+	gValueSetString = func(v *gValue, s *byte) {
+		c0rt.GP2(uintptr(symGValueSetString), uintptr(unsafe.Pointer(v)), uintptr(unsafe.Pointer(s)))
+		runtime.KeepAlive(v)
+		runtime.KeepAlive(s)
+	}
+	gSignalLookup = func(name *byte, itype uintptr) uint32 {
+		_c0_r := c0rt.GP2(uintptr(symGSignalLookup), uintptr(unsafe.Pointer(name)), itype)
+		runtime.KeepAlive(name)
+		return uint32(_c0_r)
+	}
 	gTypeCheckInstanceIsA = func(inst uintptr, ifaceType uintptr) int32 {
 		return int32(c0rt.GP2(uintptr(symGTypeCheckInstanceIsA), inst, ifaceType))
+	}
+	gTypeQueryFn = func(gtype uintptr, query *gTypeQuery) {
+		c0rt.GP2(uintptr(symGTypeQuery), gtype, uintptr(unsafe.Pointer(query)))
+		runtime.KeepAlive(query)
 	}
 	soupMessageHeadersNew = func(typ int32) uintptr { return c0rt.GP1(uintptr(symSoupMessageHeadersNew), uintptr(typ)) }
 	soupMessageHeadersAppend = func(hdrs uintptr, name *byte, value *byte) {
@@ -114,6 +135,14 @@ func init() {
 	webkitGetMinorVersion = func() uint32 { return uint32(c0rt.GP0(uintptr(symWebKitGetMinorVersion))) }
 	webkitGetMicroVersion = func() uint32 { return uint32(c0rt.GP0(uintptr(symWebKitGetMicroVersion))) }
 	webkitWebViewGetType = func() uintptr { return c0rt.GP0(uintptr(symWebKitWebViewGetType)) }
+	webkitInputMethodContextGetType = func() uintptr { return c0rt.GP0(uintptr(symWebKitInputMethodContextGetType)) }
+	webkitInputMethodUnderlineNew = func(startOffset uint32, endOffset uint32) uintptr {
+		return c0rt.GP2(uintptr(symWebKitInputMethodUnderlineNew), uintptr(startOffset), uintptr(endOffset))
+	}
+	webkitInputMethodUnderlineSetColor = func(underline uintptr, color *webkitColor) {
+		c0rt.GP2(uintptr(symWebKitInputMethodUnderlineSetColor), underline, uintptr(unsafe.Pointer(color)))
+		runtime.KeepAlive(color)
+	}
 	webkitWebViewGetWPEView = func(wv uintptr) uintptr { return c0rt.GP1(uintptr(symWebKitWebViewGetWPEView), wv) }
 	webkitWebViewCanGoBack = func(wv uintptr) int32 { return int32(c0rt.GP1(uintptr(symWebKitWebViewCanGoBack), wv)) }
 	webkitWebViewCanGoForward = func(wv uintptr) int32 { return int32(c0rt.GP1(uintptr(symWebKitWebViewCanGoForward), wv)) }
@@ -255,6 +284,14 @@ func init() {
 	gSignalHandlerDisconnect = func(inst uintptr, handlerID uintptr) {
 		c0rt.ReenterGP2(uintptr(symGSignalHandlerDisconnect), inst, handlerID)
 	}
+	gSignalEmitv = func(instanceAndParams *gValue, signalID uint32, detail uint32, returnValue *gValue) {
+		_c0_hf := c0rt.Acquire()
+		_c0_hf.Pins[0] = unsafe.Pointer(instanceAndParams)
+		_c0_hf.Pins[1] = unsafe.Pointer(returnValue)
+		_c0_hf.Frame = c0rt.Frame{Fn: uintptr(symGSignalEmitv), GP: [8]uintptr{uintptr(unsafe.Pointer(instanceAndParams)), uintptr(signalID), uintptr(detail), uintptr(unsafe.Pointer(returnValue))}}
+		_c0_hf.Exec()
+		c0rt.Release(_c0_hf)
+	}
 	gTypeClassRef = func(gtype uintptr) unsafe.Pointer {
 		_c0_hf := c0rt.Acquire()
 		_c0_hf.Frame = c0rt.Frame{Fn: uintptr(symGTypeClassRef), GP: [8]uintptr{gtype}}
@@ -262,6 +299,27 @@ func init() {
 		_c0_ret := _c0_hf.RetPtr()
 		c0rt.Release(_c0_hf)
 		return _c0_ret
+	}
+	gTypeRegisterStaticSimple = func(parentType uintptr, typeName *byte, classSize uint32, classInit uintptr, instSize uint32, instInit uintptr, flags int32) uintptr {
+		if runtime.GOARCH == "arm64" {
+			_c0_hf := c0rt.Acquire()
+			_c0_hf.Pins[0] = unsafe.Pointer(typeName)
+			_c0_hf.Frame = c0rt.Frame{Fn: uintptr(symGTypeRegisterStaticSimple), GP: [8]uintptr{parentType, uintptr(unsafe.Pointer(typeName)), uintptr(classSize), classInit, uintptr(instSize), instInit, uintptr(flags)}}
+			_c0_hf.Exec()
+			_c0_ret := _c0_hf.GR[0]
+			c0rt.Release(_c0_hf)
+			return _c0_ret
+		} else {
+			_c0_hf := c0rt.Acquire()
+			_c0_bp := unsafe.Pointer(&_c0_hf.Buf[0])
+			_c0_hf.Pins[0] = unsafe.Pointer(typeName)
+			c0rt.WriteU64(_c0_bp, 0, 4, uint64(uintptr(flags)))
+			_c0_hf.Frame = c0rt.Frame{Fn: uintptr(symGTypeRegisterStaticSimple), GP: [8]uintptr{parentType, uintptr(unsafe.Pointer(typeName)), uintptr(classSize), classInit, uintptr(instSize), instInit}, Stack: _c0_bp, StackSz: 8}
+			_c0_hf.Exec()
+			_c0_ret := _c0_hf.GR[0]
+			c0rt.Release(_c0_hf)
+			return _c0_ret
+		}
 	}
 	gCancellableNew = func() uintptr { return c0rt.ReenterGP0(uintptr(symGCancellableNew)) }
 	gCancellableCancel = func(c uintptr) { c0rt.ReenterGP1(uintptr(symGCancellableCancel), c) }
@@ -388,6 +446,10 @@ func init() {
 		_c0_hf.Frame = c0rt.Frame{Fn: uintptr(symWebKitWebViewExecEditingCmdWithArg), GP: [8]uintptr{wv, uintptr(unsafe.Pointer(cmd)), uintptr(unsafe.Pointer(arg))}}
 		_c0_hf.Exec()
 		c0rt.Release(_c0_hf)
+	}
+	webkitWebViewTerminateWebProcess = func(wv uintptr) { c0rt.ReenterGP1(uintptr(symWebKitWebViewTerminateWebProcess), wv) }
+	webkitWebViewSetInputMethodContext = func(wv uintptr, imCtx uintptr) {
+		c0rt.ReenterGP2(uintptr(symWebKitWebViewSetInputMethodContext), wv, imCtx)
 	}
 	webkitWebViewEvaluateJS = func(wv uintptr, script *byte, length int64, worldName *byte, sourceURI *byte, cancellable uintptr, cb uintptr, userData uintptr) {
 		if runtime.GOARCH == "arm64" {
@@ -658,6 +720,52 @@ var _c0_cb_wpeGLibInvokeCB_call = _c0_cb_wpeGLibInvokeCB_wrap
 var _c0_cb_wpeGLibInvokeCB_abi0 uintptr
 
 func wpeGLibInvokeCBAddr() uintptr { return _c0_cb_wpeGLibInvokeCB_abi0 }
+
+type _c0_cbframe_wpeIMClassInitCB struct {
+	_  structs.HostLayout
+	a0 uintptr
+	a1 uintptr
+}
+
+func _c0_cb_wpeIMClassInitCB_wrap(f *_c0_cbframe_wpeIMClassInitCB) {
+	wpeIMClassInitCBImpl(f.a0, f.a1)
+}
+
+var _c0_cb_wpeIMClassInitCB_call = _c0_cb_wpeIMClassInitCB_wrap
+var _c0_cb_wpeIMClassInitCB_abi0 uintptr
+
+func wpeIMClassInitCBAddr() uintptr { return _c0_cb_wpeIMClassInitCB_abi0 }
+
+type _c0_cbframe_wpeIMGetPreeditCB struct {
+	_  structs.HostLayout
+	a0 uintptr
+	a1 **byte
+	a2 *uintptr
+	a3 *uint32
+}
+
+func _c0_cb_wpeIMGetPreeditCB_wrap(f *_c0_cbframe_wpeIMGetPreeditCB) {
+	wpeIMGetPreeditCBImpl(f.a0, f.a1, f.a2, f.a3)
+}
+
+var _c0_cb_wpeIMGetPreeditCB_call = _c0_cb_wpeIMGetPreeditCB_wrap
+var _c0_cb_wpeIMGetPreeditCB_abi0 uintptr
+
+func wpeIMGetPreeditCBAddr() uintptr { return _c0_cb_wpeIMGetPreeditCB_abi0 }
+
+type _c0_cbframe_wpeIMResetCB struct {
+	_  structs.HostLayout
+	a0 uintptr
+}
+
+func _c0_cb_wpeIMResetCB_wrap(f *_c0_cbframe_wpeIMResetCB) {
+	wpeIMResetCBImpl(f.a0)
+}
+
+var _c0_cb_wpeIMResetCB_call = _c0_cb_wpeIMResetCB_wrap
+var _c0_cb_wpeIMResetCB_abi0 uintptr
+
+func wpeIMResetCBAddr() uintptr { return _c0_cb_wpeIMResetCB_abi0 }
 
 type _c0_cbframe_wpeLoadChangedCB struct {
 	_  structs.HostLayout

@@ -207,14 +207,17 @@ func (wv *linuxWebView) handleRenderBuffer(view, buf uintptr) {
 	isSHM := gTypeCheckInstanceIsA(buf, wpeBufferSHMGetType()) != 0
 
 	// Path 1: Zero-copy DMA-BUF export when Etch Vulkan DMA-BUF import is active.
-	if isDMABuf && wv.allowDMABuf {
+	if isDMABuf && wv.allowDMABuf.Load() {
 		nPlanes := int(wpeBufferDMABufGetNPlanes(buf))
 		fourcc := wpeBufferDMABufGetFormat(buf)
 		fd0 := int(wpeBufferDMABufGetFD(buf, 0))
+		stride0 := wpeBufferDMABufGetStride(buf, 0)
 		texFmt, fmtOK := drmFourCCToTextureFormat(fourcc)
-		if nPlanes == 1 && fd0 >= 0 && fmtOK {
+		if nPlanes == 1 && fd0 >= 0 && stride0 >= uint32(w*4) && fmtOK {
 			dupFD, err := unix.FcntlInt(uintptr(fd0), unix.F_DUPFD_CLOEXEC, 0)
 			if err == nil && dupFD >= 0 {
+				mod := wpeBufferDMABufGetMod(buf)
+				wv.lastDMABufFourCC.Store(fourcc)
 				gObjectRef(buf)
 				var relOnce sync.Once
 				onRelease := func() {
@@ -236,10 +239,10 @@ func (wv *linuxWebView) handleRenderBuffer(view, buf uintptr) {
 					BackendHint:    gpu.BackendVulkan,
 					FD:             int32(dupFD),
 					PlaneCount:     1,
-					Strides:        [4]uint32{wpeBufferDMABufGetStride(buf, 0)},
+					Strides:        [4]uint32{stride0},
 					Offsets:        [4]uint32{wpeBufferDMABufGetOffset(buf, 0)},
-					DRMModifier:    wpeBufferDMABufGetMod(buf),
-					HasDRMModifier: true,
+					DRMModifier:    mod,
+					HasDRMModifier: mod != drmFormatModInvalid,
 					OnRelease:      onRelease,
 				}
 				// Acknowledge presentation so WPE paces subsequent VSync frames cleanly;
