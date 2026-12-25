@@ -3,8 +3,6 @@
 package engine
 
 import (
-	"fmt"
-
 	"ekesti.dev/etch"
 	"ekesti.dev/etch/native/linux"
 
@@ -17,6 +15,10 @@ var (
 	_ = linux.WaylandHandles
 	_ = linux.SupportsDMABuf
 )
+
+func init() {
+	newHeadlessPlatformHook = newLinuxHeadless
+}
 
 func probePlatform() protocol.RuntimeInfo {
 	lib, err := loadWPE()
@@ -40,6 +42,10 @@ func probePlatform() protocol.RuntimeInfo {
 	}
 }
 
-func newPlatform(_ *etch.Window, _ protocol.Options, _ protocol.Callbacks) (Backend, error) {
-	return nil, fmt.Errorf("%w: linux WPE WebKit backend construction in progress", protocol.ErrRuntimeUnavailable)
+func newPlatform(win *etch.Window, opts protocol.Options, cb protocol.Callbacks) (Backend, error) {
+	return newLinuxWebView(win, opts, cb)
+}
+
+func newLinuxHeadless(opts protocol.Options, cb protocol.Callbacks) (Backend, error) {
+	return newLinuxWebView(nil, opts, cb)
 }

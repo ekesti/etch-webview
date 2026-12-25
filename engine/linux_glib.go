@@ -34,6 +34,7 @@ type glibRuntime struct {
 	eglDisplay  uintptr
 	displayOnce bool
 	displayErr  error
+	eglReadback eglReadbackState
 }
 
 var (
