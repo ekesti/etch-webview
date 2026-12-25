@@ -1,15 +1,15 @@
 // Package view provides the Etch UI WebView component, mounting either an
-// under-surface native view (ui.NativeView) or a zero-copy external texture
-// (ui.Texture) with customizable fallback rendering.
+// under-surface native view (ui.NativeView on macOS/Windows) or a zero-copy
+// external texture / CPU pixel buffer (ui.Texture / ui.Image on Linux Wayland
+// WPE WebKit) with narrow-scope updates, full input forwarding, and fallback UI.
 package view
 
 import (
 	"context"
+	"slices"
 	"sync"
 
 	"ekesti.dev/etch"
-	"ekesti.dev/etch/gfx/gpu"
-	"ekesti.dev/etch/ui"
 
 	"ekesti.dev/etch-webview/bridge"
 	"ekesti.dev/etch-webview/engine"
@@ -22,73 +22,156 @@ type Options struct {
 	protocol.Callbacks
 }
 
-// RenderOptions configures how Render mounts a WebView inside an Etch UI tree.
-type RenderOptions struct {
-	// NativeHandle overrides the ui.NativeViewHandle mounted for tests
-	// (e.g. *uitest.MockNativeView) when WebView is backed by a test double.
-	NativeHandle ui.NativeViewHandle
-	// Fallback renders inside the stretched container when the WebView is nil,
-	// closed, or unavailable on the current platform.
-	Fallback func(c *ui.Ctx)
-}
-
-// WebView owns a live platform engine.Backend and its JS <-> Go bridge.
-// Safe to pass across goroutines; implements io.Closer for ui.Use cleanup.
+// WebView owns a live platform engine.Backend and its authenticated JS <-> Go
+// bridge. All methods are safe to call from any goroutine. WebView implements
+// io.Closer so ui.Use disposes it automatically when its owning scope unmounts.
 type WebView struct {
 	mu      sync.RWMutex
 	backend engine.Backend
 	bridge  *bridge.Bridge
+	ctx     context.Context
+	cancel  context.CancelFunc
 	closed  bool
 }
 
 // New creates a WebView bound to win using the current platform's system engine.
 func New(win *etch.Window, opts Options) (*WebView, error) {
-	var b *bridge.Bridge
-	var wv *WebView
+	return newWebView(opts, func(po protocol.Options, cb protocol.Callbacks) (engine.Backend, error) {
+		return engine.New(win, po, cb)
+	})
+}
+
+// NewHeadless creates a windowless offscreen WebView on platforms that support
+// headless texture rendering (such as Linux WPE WebKit).
+func NewHeadless(opts Options) (*WebView, error) {
+	return newWebView(opts, engine.NewHeadless)
+}
+
+func newWebView(opts Options, create func(protocol.Options, protocol.Callbacks) (engine.Backend, error)) (*WebView, error) {
+	if opts.BackgroundColor != "" && !opts.Transparent {
+		if _, err := protocol.ParseBackground(opts.BackgroundColor); err != nil {
+			return nil, err
+		}
+	}
+	for i := range opts.Schemes {
+		if opts.Schemes[i].Scheme == "" {
+			continue
+		}
+		if _, err := protocol.ValidateScheme(opts.Schemes[i].Scheme); err != nil {
+			return nil, err
+		}
+	}
+
+	trusted := deriveTrustedOrigins(opts.Options)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	wv := &WebView{
+		ctx:    ctx,
+		cancel: cancel,
+	}
 
 	br, err := bridge.New(bridge.Config{
-		TrustedOrigins: opts.TrustedOrigins,
+		TrustedOrigins: trusted,
 		SendJS: func(js string) error {
-			if wv == nil {
-				return protocol.ErrClosed
-			}
 			return wv.Eval(js)
 		},
 	})
 	if err != nil {
+		cancel()
 		return nil, err
 	}
-	b = br
+	wv.bridge = br
 
 	userCB := opts.Callbacks
-	opts.UserScripts = append([]protocol.UserScript{{
-		Source:        b.InitScript(),
+	engineOpts := opts.Options
+	engineOpts.TrustedOrigins = trusted
+	engineOpts.UserScripts = append([]protocol.UserScript{{
+		Source:        br.InitScript(),
 		InjectionTime: protocol.InjectDocumentStart,
+		AllFrames:     false,
+		Internal:      true,
 	}}, opts.UserScripts...)
-	opts.Callbacks.OnMessage = func(ev protocol.MessageEvent) {
-		if err := b.HandleRawMessage(context.Background(), ev); err == nil {
+
+	engineCB := userCB
+	engineCB.OnMessage = func(ev protocol.MessageEvent) {
+		if br.HasSecretPrefix(ev.Body) {
+			go func() {
+				_ = br.HandleRawMessage(ctx, ev)
+			}()
 			return
 		}
 		if userCB.OnMessage != nil {
 			userCB.OnMessage(ev)
 		}
 	}
+	engineCB.OnClosed = func() {
+		wv.markBackendClosed()
+		if userCB.OnClosed != nil {
+			userCB.OnClosed()
+		}
+	}
 
-	be, err := engine.New(win, opts.Options, opts.Callbacks)
+	be, err := create(engineOpts, engineCB)
 	if err != nil {
-		_ = b.Close()
+		cancel()
+		_ = br.Close()
 		return nil, err
 	}
-	wv = &WebView{backend: be, bridge: b}
+
+	wv.mu.Lock()
+	if wv.closed {
+		wv.mu.Unlock()
+		_ = be.Close()
+		return nil, protocol.ErrClosed
+	}
+	wv.backend = be
+	wv.mu.Unlock()
 	return wv, nil
+}
+
+// deriveTrustedOrigins returns opts.TrustedOrigins when explicitly configured;
+// otherwise it derives defaults from opts.URL, opts.BaseURL, and opts.Schemes.
+// Inline HTML with no URL/BaseURL/Schemes returns nil so opaque ("null") origins
+// work while remaining protected by the per-view cryptographic bridge secret.
+func deriveTrustedOrigins(opts protocol.Options) []string {
+	if len(opts.TrustedOrigins) > 0 {
+		return slices.Clone(opts.TrustedOrigins)
+	}
+	var out []string
+	add := func(o string) {
+		if o == "" || o == protocol.OpaqueOrigin {
+			return
+		}
+		if !slices.Contains(out, o) {
+			out = append(out, o)
+		}
+	}
+	if opts.URL != "" {
+		add(protocol.OriginOf(opts.URL))
+	}
+	if opts.BaseURL != "" {
+		add(protocol.OriginOf(opts.BaseURL))
+	}
+	for _, sh := range opts.Schemes {
+		if sc, err := protocol.ValidateScheme(sh.Scheme); err == nil {
+			add(sc + "://*")
+		}
+	}
+	return out
 }
 
 // NewWithBackend constructs a WebView around a custom or mock engine.Backend.
 func NewWithBackend(be engine.Backend, br *bridge.Bridge) *WebView {
-	return &WebView{backend: be, bridge: br}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &WebView{
+		backend: be,
+		bridge:  br,
+		ctx:     ctx,
+		cancel:  cancel,
+	}
 }
 
-// Bridge returns the WebView's JS <-> Go RPC/event bridge.
+// Bridge returns the WebView's JS <-> Go RPC and event bridge.
 func (w *WebView) Bridge() *bridge.Bridge {
 	if w == nil {
 		return nil
@@ -98,18 +181,154 @@ func (w *WebView) Bridge() *bridge.Bridge {
 
 // Page returns the underlying protocol.Page control surface, or nil if closed.
 func (w *WebView) Page() protocol.Page {
+	be := w.liveBackend()
+	if be == nil {
+		return nil
+	}
+	return be
+}
+
+// NativeView returns the underlying *etch.NativeView on native-view backends
+// (macOS/Windows), or nil on texture-backed backends or when closed.
+func (w *WebView) NativeView() *etch.NativeView {
+	be := w.liveBackend()
+	if be == nil {
+		return nil
+	}
+	return be.NativeView()
+}
+
+func (w *WebView) liveBackend() engine.Backend {
 	if w == nil {
 		return nil
 	}
 	w.mu.RLock()
-	defer w.mu.RUnlock()
-	if w.closed {
+	if w.closed || w.backend == nil {
+		w.mu.RUnlock()
 		return nil
 	}
-	return w.backend
+	be := w.backend
+	w.mu.RUnlock()
+	if be.IsClosed() {
+		return nil
+	}
+	return be
 }
 
-// Eval evaluates JavaScript inside the active page.
+func (w *WebView) markBackendClosed() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return
+	}
+	w.closed = true
+	cancel := w.cancel
+	br := w.bridge
+	w.backend = nil
+	w.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if br != nil {
+		_ = br.Close()
+	}
+}
+
+// LoadURL navigates the WebView to url.
+func (w *WebView) LoadURL(url string) error {
+	p := w.Page()
+	if p == nil {
+		return protocol.ErrClosed
+	}
+	return p.LoadURL(url)
+}
+
+// LoadHTML loads inline HTML markup with an optional baseURL.
+func (w *WebView) LoadHTML(html, baseURL string) error {
+	p := w.Page()
+	if p == nil {
+		return protocol.ErrClosed
+	}
+	return p.LoadHTML(html, baseURL)
+}
+
+// Reload reloads the current document.
+func (w *WebView) Reload(ignoreCache bool) error {
+	p := w.Page()
+	if p == nil {
+		return protocol.ErrClosed
+	}
+	return p.Reload(ignoreCache)
+}
+
+// StopLoading cancels any in-progress navigation.
+func (w *WebView) StopLoading() error {
+	p := w.Page()
+	if p == nil {
+		return protocol.ErrClosed
+	}
+	return p.StopLoading()
+}
+
+// GoBack navigates one entry backward in session history.
+func (w *WebView) GoBack() error {
+	p := w.Page()
+	if p == nil {
+		return protocol.ErrClosed
+	}
+	return p.GoBack()
+}
+
+// GoForward navigates one entry forward in session history.
+func (w *WebView) GoForward() error {
+	p := w.Page()
+	if p == nil {
+		return protocol.ErrClosed
+	}
+	return p.GoForward()
+}
+
+// CanGoBack reports whether backward navigation is available.
+func (w *WebView) CanGoBack() bool {
+	p := w.Page()
+	return p != nil && p.CanGoBack()
+}
+
+// CanGoForward reports whether forward navigation is available.
+func (w *WebView) CanGoForward() bool {
+	p := w.Page()
+	return p != nil && p.CanGoForward()
+}
+
+// URL returns the current committed URL, or empty string when closed.
+func (w *WebView) URL() string {
+	p := w.Page()
+	if p == nil {
+		return ""
+	}
+	return p.URL()
+}
+
+// Title returns the current document title, or empty string when closed.
+func (w *WebView) Title() string {
+	p := w.Page()
+	if p == nil {
+		return ""
+	}
+	return p.Title()
+}
+
+// IsLoading reports whether the WebView is currently loading a page.
+func (w *WebView) IsLoading() bool {
+	p := w.Page()
+	return p != nil && p.IsLoading()
+}
+
+// Eval evaluates JavaScript inside the active page without waiting for a result.
 func (w *WebView) Eval(js string) error {
 	p := w.Page()
 	if p == nil {
@@ -118,17 +337,136 @@ func (w *WebView) Eval(js string) error {
 	return p.Eval(js)
 }
 
-// IsClosed reports whether the WebView has been closed.
-func (w *WebView) IsClosed() bool {
-	if w == nil {
-		return true
+// EvalResult evaluates JavaScript inside the active page and returns its
+// JSON-encoded result string.
+func (w *WebView) EvalResult(ctx context.Context, js string) (string, error) {
+	p := w.Page()
+	if p == nil {
+		return "", protocol.ErrClosed
 	}
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-	return w.closed || w.backend == nil || w.backend.IsClosed()
+	return p.EvalResult(ctx, js)
 }
 
-// Close releases the bridge and platform WebView resources.
+// SetUserScripts replaces caller-provided user scripts while preserving the
+// internal bridge bootstrap script.
+func (w *WebView) SetUserScripts(scripts []protocol.UserScript) error {
+	p := w.Page()
+	if p == nil {
+		return protocol.ErrClosed
+	}
+	return p.SetUserScripts(scripts)
+}
+
+// SetBackgroundColor updates the WebView fill color.
+func (w *WebView) SetBackgroundColor(color string) error {
+	p := w.Page()
+	if p == nil {
+		return protocol.ErrClosed
+	}
+	if color != "" {
+		if _, err := protocol.ParseBackground(color); err != nil {
+			return err
+		}
+	}
+	return p.SetBackgroundColor(color)
+}
+
+// SetZoom sets the page zoom factor (e.g. 1.0 for 100%).
+func (w *WebView) SetZoom(factor float64) error {
+	p := w.Page()
+	if p == nil {
+		return protocol.ErrClosed
+	}
+	return p.SetZoom(factor)
+}
+
+// Zoom returns the current page zoom factor (1.0 when closed).
+func (w *WebView) Zoom() float64 {
+	p := w.Page()
+	if p == nil {
+		return 1.0
+	}
+	return p.Zoom()
+}
+
+// SetMuted mutes or unmutes media playback in the WebView.
+func (w *WebView) SetMuted(muted bool) error {
+	p := w.Page()
+	if p == nil {
+		return protocol.ErrClosed
+	}
+	return p.SetMuted(muted)
+}
+
+// IsMuted reports whether WebView audio is muted.
+func (w *WebView) IsMuted() bool {
+	p := w.Page()
+	return p != nil && p.IsMuted()
+}
+
+// OpenDevTools opens the engine's developer tools / Web Inspector.
+func (w *WebView) OpenDevTools() error {
+	p := w.Page()
+	if p == nil {
+		return protocol.ErrClosed
+	}
+	return p.OpenDevTools()
+}
+
+// CloseDevTools closes developer tools when supported by the platform engine.
+func (w *WebView) CloseDevTools() error {
+	p := w.Page()
+	if p == nil {
+		return protocol.ErrClosed
+	}
+	return p.CloseDevTools()
+}
+
+// IsDevToolsOpen reports whether developer tools are currently open.
+func (w *WebView) IsDevToolsOpen() bool {
+	p := w.Page()
+	return p != nil && p.IsDevToolsOpen()
+}
+
+// CapturePNG captures the visible WebView viewport as PNG bytes.
+func (w *WebView) CapturePNG(ctx context.Context) ([]byte, error) {
+	p := w.Page()
+	if p == nil {
+		return nil, protocol.ErrClosed
+	}
+	return p.CapturePNG(ctx)
+}
+
+// ClearBrowsingData clears cookies, cache, and site storage for this WebView.
+func (w *WebView) ClearBrowsingData(ctx context.Context) error {
+	p := w.Page()
+	if p == nil {
+		return protocol.ErrClosed
+	}
+	return p.ClearBrowsingData(ctx)
+}
+
+// Focus gives keyboard focus to the WebView.
+func (w *WebView) Focus() {
+	if p := w.Page(); p != nil {
+		p.Focus()
+	}
+}
+
+// Blur removes keyboard focus from the WebView.
+func (w *WebView) Blur() {
+	if p := w.Page(); p != nil {
+		p.Blur()
+	}
+}
+
+// IsClosed reports whether the WebView has been closed.
+func (w *WebView) IsClosed() bool {
+	return w.liveBackend() == nil
+}
+
+// Close releases the bridge, cancels in-flight RPC handler contexts, and closes
+// the platform WebView backend. Safe to call multiple times.
 func (w *WebView) Close() error {
 	if w == nil {
 		return nil
@@ -139,10 +477,16 @@ func (w *WebView) Close() error {
 		return nil
 	}
 	w.closed = true
-	be, br := w.backend, w.bridge
+	be, br, cancel := w.backend, w.bridge, w.cancel
 	w.backend = nil
 	w.mu.Unlock()
 
+	if cancel != nil {
+		cancel()
+	}
+	if tb, ok := be.(engine.TextureBackend); ok {
+		tb.SetOnFrame(nil)
+	}
 	var firstErr error
 	if br != nil {
 		firstErr = br.Close()
@@ -153,66 +497,4 @@ func (w *WebView) Close() error {
 		}
 	}
 	return firstErr
-}
-
-type textureState struct {
-	handle gpu.TextureHandle
-}
-
-// Render mounts wv inside the current Etch layout tree.
-//
-// When wv exposes an *etch.NativeView (macOS/Windows) or RenderOptions.NativeHandle
-// is provided, Render mounts ui.NativeView so Etch punches a rounded transparent
-// hole under the surface. When wv exposes an external DMA-BUF texture (Linux
-// Wayland WPE WebKit), Render registers/updates it and mounts ui.Texture. When
-// wv is nil or closed, Render degrades to a stretched Box running Fallback.
-func Render(c *ui.Ctx, wv *WebView, opts ...RenderOptions) ui.Node {
-	var o RenderOptions
-	if len(opts) > 0 {
-		o = opts[0]
-	}
-	texState := ui.Use[textureState](c)
-
-	if o.NativeHandle != nil && !o.NativeHandle.IsDestroyed() {
-		return ui.NativeView(c, o.NativeHandle)
-	}
-	if wv != nil && !wv.IsClosed() {
-		wv.mu.RLock()
-		be := wv.backend
-		wv.mu.RUnlock()
-		if be != nil {
-			if nv := be.NativeView(); nv != nil && !nv.IsDestroyed() {
-				return ui.NativeView(c, nv)
-			}
-			if tb, ok := be.(engine.TextureBackend); ok {
-				if frame, hasFrame := tb.ConsumeFrame(); hasFrame {
-					if frame.Kind == engine.TextureFrameExternal {
-						res := c.Resources()
-						if res != nil {
-							if !texState.handle.Valid() {
-								if h, err := res.RegisterTexture(frame.Desc); err == nil {
-									texState.handle = h
-								}
-							} else if h, err := res.UpdateTexture(texState.handle, frame.Desc); err == nil {
-								texState.handle = h
-							}
-						} else {
-							frame.Release()
-						}
-					} else {
-						frame.Release()
-					}
-				}
-				if texState.handle.Valid() {
-					return ui.Texture(c, texState.handle).AlignSelf(ui.AlignStretch)
-				}
-			}
-		}
-	}
-
-	box := ui.Box(c).AlignSelf(ui.AlignStretch)
-	if o.Fallback != nil {
-		return box.Body(func() { o.Fallback(c) })
-	}
-	return box
 }
