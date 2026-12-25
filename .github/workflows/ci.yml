@@ -51,6 +51,9 @@ jobs:
             exit 1
           fi
 
+      - name: check architecture & c0 FFI hygiene guards
+        run: go test -v -count=1 -run 'TestLayerImportDAG|TestEngineNoStaleFFI' .
+
       - name: build & vet linux/amd64
         run: |
           GOOS=linux GOARCH=amd64 go build ./...
