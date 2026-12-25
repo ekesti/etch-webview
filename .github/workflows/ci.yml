@@ -1,0 +1,124 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "**/*.go"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/ci.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "**/*.go"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  cross:
+    name: cross build & vet
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - name: checkout
+        uses: actions/checkout@v7
+
+      - name: setup go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: verify modules
+        run: go mod verify
+
+      - name: check public APIs only
+        run: |
+          if go list -f '{{range .Imports}}{{$.ImportPath}} -> {{.}}{{"\n"}}{{end}}' ./... | grep -E ' -> ekesti\.dev/etch/internal/'; then
+            echo "::error::packages must not import ekesti.dev/etch/internal/"
+            exit 1
+          fi
+
+      - name: build & vet linux/amd64
+        run: |
+          GOOS=linux GOARCH=amd64 go build ./...
+          GOOS=linux GOARCH=amd64 go vet ./...
+
+      - name: build & vet linux/arm64
+        run: |
+          GOOS=linux GOARCH=arm64 go build ./...
+          GOOS=linux GOARCH=arm64 go vet ./...
+
+      - name: build & vet darwin/arm64
+        run: |
+          GOOS=darwin GOARCH=arm64 go build ./...
+          GOOS=darwin GOARCH=arm64 go vet ./...
+
+      - name: build & vet darwin/amd64
+        run: |
+          GOOS=darwin GOARCH=amd64 go build ./...
+          GOOS=darwin GOARCH=amd64 go vet ./...
+
+      - name: build & vet windows/amd64
+        run: |
+          GOOS=windows GOARCH=amd64 go build ./...
+          GOOS=windows GOARCH=amd64 go vet ./...
+
+      - name: build & vet windows/arm64
+        run: |
+          GOOS=windows GOARCH=arm64 go build ./...
+          GOOS=windows GOARCH=arm64 go vet ./...
+
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: test linux
+            os: ubuntu-latest
+            cgo: "0"
+            cmd: go test -count=1 ./...
+          - name: race linux
+            os: ubuntu-latest
+            cgo: "1"
+            cmd: go test -race -count=1 ./...
+          - name: test macos
+            os: macos-latest
+            cgo: "0"
+            cmd: go test -count=1 ./...
+          - name: race macos
+            os: macos-latest
+            cgo: "1"
+            cmd: go test -race -count=1 ./...
+          - name: test windows
+            os: windows-latest
+            cgo: "0"
+            cmd: go test -count=1 ./...
+    env:
+      CGO_ENABLED: ${{ matrix.cgo }}
+    steps:
+      - name: checkout
+        uses: actions/checkout@v7
+
+      - name: setup go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: run tests
+        shell: bash
+        run: ${{ matrix.cmd }}

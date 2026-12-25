@@ -1,0 +1,10 @@
+# Binaries & build outputs
+*.exe
+*.test
+*.out
+*.prof
+*.cpu
+*.mem
+.DS_Store
+/dist/
+/build/
