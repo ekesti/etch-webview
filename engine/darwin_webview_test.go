@@ -725,9 +725,9 @@ func TestDarwinZoomMuteDevToolsUserAgentAndClearData(t *testing.T) {
 }
 
 func TestDarwinCapturePNGTransparentAndBackgroundColor(t *testing.T) {
-	// Use a small live window so AppKit/WebKit lays out and composites the WKWebView.
-	host := newDarwinTestHost(t, 240, 180, false)
-	host.win.SetPosition(-2000, -2000)
+	// Hidden: true keeps the test completely off-screen while still driving
+	// Etch's immediate frame path (never paused by macOS window occlusion).
+	host := newDarwinTestHost(t, 240, 180, true)
 
 	loadCh := make(chan protocol.LoadEvent, 16)
 	be, err := engine.New(host.win, protocol.Options{
@@ -857,7 +857,7 @@ func TestDarwinScrollToContainer(t *testing.T) {
 		Title:   "ScrollToContainerTest",
 		Width:   300,
 		Height:  200,
-		Hidden:  false,
+		Hidden:  true,
 		Content: root.Content(),
 	})
 	if err != nil {
@@ -921,6 +921,7 @@ var (
 	cgCFRelease        func(cf uintptr)
 	testMsgSendAddr    uintptr
 	testMsgRect        func(obj objc.ID, sel objc.SEL) struct{ X, Y, W, H float64 }
+	testMsgConvertRect func(obj objc.ID, sel objc.SEL, r struct{ X, Y, W, H float64 }, view objc.ID) struct{ X, Y, W, H float64 }
 )
 
 func sendSyntheticScrollEvent(t *testing.T, wkView uintptr, deltaY int32) {
@@ -954,6 +955,7 @@ func sendSyntheticScrollEvent(t *testing.T, wkView uintptr, deltaY int32) {
 			}
 		}
 		purego.RegisterFunc(&testMsgRect, stretAddr)
+		purego.RegisterFunc(&testMsgConvertRect, stretAddr)
 	})
 
 	etch.RunOnMain(func() {
@@ -964,8 +966,14 @@ func sendSyntheticScrollEvent(t *testing.T, wkView uintptr, deltaY int32) {
 		}
 		defer cgCFRelease(cg)
 
-		// Set CGEvent location so [NSEvent locationInWindow] lands at (150, 100)
-		// inside the 300x200 EtchSurfaceView.
+		// Compute the center of wkView in window coordinates so the windowless
+		// NSEvent's locationInWindow lands directly over the WebView regardless
+		// of screen size, titlebar height, or window placement.
+		bounds := testMsgRect(objc.ID(wkView), objc.RegisterName("bounds"))
+		inWin := testMsgConvertRect(objc.ID(wkView), objc.RegisterName("convertRect:toView:"), bounds, 0)
+		midX := inWin.X + inWin.W/2
+		midY := inWin.Y + inWin.H/2
+
 		screens, _, _ := purego.SyscallN(testMsgSendAddr, uintptr(objc.GetClass("NSScreen")), uintptr(objc.RegisterName("screens")))
 		screenH := 900.0
 		if screens != 0 {
@@ -977,7 +985,7 @@ func sendSyntheticScrollEvent(t *testing.T, wkView uintptr, deltaY int32) {
 				}
 			}
 		}
-		cgEventSetLocation(cg, 150, screenH-100)
+		cgEventSetLocation(cg, midX, screenH-midY)
 		cgEventSetIntField(cg, 96, int64(deltaY)) // kCGScrollWheelEventPointDeltaAxis1
 		cgEventSetIntField(cg, 99, 2)             // kCGScrollPhaseChanged -> NSEventPhaseChanged
 		nsEventCls := uintptr(objc.GetClass("NSEvent"))
