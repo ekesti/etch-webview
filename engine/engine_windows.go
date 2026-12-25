@@ -19,12 +19,16 @@ var (
 )
 
 func probePlatform() protocol.RuntimeInfo {
-	return protocol.RuntimeInfo{
+	info := protocol.RuntimeInfo{
 		Engine:      "WebView2",
-		Available:   false,
 		InlineMode:  "native-view",
-		InstallHint: "Install the Microsoft Edge WebView2 Runtime (https://go.microsoft.com/fwlink/p/?LinkId=2124703)",
+		InstallHint: "Install the Microsoft Edge WebView2 Runtime (" + webView2DownloadURL + ")",
 	}
+	if rt, err := locateWebView2Runtime(); err == nil {
+		info.Available = true
+		info.Version = rt.Version
+	}
+	return info
 }
 
 func newPlatform(win *etch.Window, _ protocol.Options, _ protocol.Callbacks) (Backend, error) {
