@@ -14,13 +14,9 @@ import (
 	"os"
 	"runtime"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/ebitengine/purego"
-	"github.com/ebitengine/purego/objc"
 
 	"ekesti.dev/etch"
 	"ekesti.dev/etch/native/macos"
@@ -913,87 +909,11 @@ func TestDarwinScrollToContainer(t *testing.T) {
 	}
 }
 
-var (
-	cgScrollOnce       sync.Once
-	cgScrollCreate     func(source uintptr, units uint32, wheelCount uint32, wheel1 int32) uintptr
-	cgEventSetIntField func(ev uintptr, field uint32, val int64)
-	cgEventSetLocation func(ev uintptr, x, y float64)
-	cgCFRelease        func(cf uintptr)
-	testMsgSendAddr    uintptr
-	testMsgRect        func(obj objc.ID, sel objc.SEL) struct{ X, Y, W, H float64 }
-	testMsgConvertRect func(obj objc.ID, sel objc.SEL, r struct{ X, Y, W, H float64 }, view objc.ID) struct{ X, Y, W, H float64 }
-)
-
 func sendSyntheticScrollEvent(t *testing.T, wkView uintptr, deltaY int32) {
 	t.Helper()
-	cgScrollOnce.Do(func() {
-		libCG, err := purego.Dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", purego.RTLD_GLOBAL|purego.RTLD_NOW)
-		if err != nil {
-			t.Fatalf("dlopen CoreGraphics: %v", err)
-		}
-		libCF, err := purego.Dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", purego.RTLD_GLOBAL|purego.RTLD_NOW)
-		if err != nil {
-			t.Fatalf("dlopen CoreFoundation: %v", err)
-		}
-		libObjC, err := purego.Dlopen("/usr/lib/libobjc.A.dylib", purego.RTLD_GLOBAL|purego.RTLD_NOW)
-		if err != nil {
-			t.Fatalf("dlopen libobjc: %v", err)
-		}
-		purego.RegisterLibFunc(&cgScrollCreate, libCG, "CGEventCreateScrollWheelEvent")
-		purego.RegisterLibFunc(&cgEventSetIntField, libCG, "CGEventSetIntegerValueField")
-		purego.RegisterLibFunc(&cgEventSetLocation, libCG, "CGEventSetLocation")
-		purego.RegisterLibFunc(&cgCFRelease, libCF, "CFRelease")
-		testMsgSendAddr, err = purego.Dlsym(libObjC, "objc_msgSend")
-		if err != nil {
-			t.Fatalf("dlsym objc_msgSend: %v", err)
-		}
-		stretAddr := testMsgSendAddr
-		if runtime.GOARCH == "amd64" {
-			stretAddr, err = purego.Dlsym(libObjC, "objc_msgSend_stret")
-			if err != nil {
-				t.Fatalf("dlsym objc_msgSend_stret: %v", err)
-			}
-		}
-		purego.RegisterFunc(&testMsgRect, stretAddr)
-		purego.RegisterFunc(&testMsgConvertRect, stretAddr)
-	})
-
-	etch.RunOnMain(func() {
-		// kCGScrollEventUnitPixel = 0
-		cg := cgScrollCreate(0, 0, 1, deltaY)
-		if cg == 0 {
-			return
-		}
-		defer cgCFRelease(cg)
-
-		// Compute the center of wkView in window coordinates so the windowless
-		// NSEvent's locationInWindow lands directly over the WebView regardless
-		// of screen size, titlebar height, or window placement.
-		bounds := testMsgRect(objc.ID(wkView), objc.RegisterName("bounds"))
-		inWin := testMsgConvertRect(objc.ID(wkView), objc.RegisterName("convertRect:toView:"), bounds, 0)
-		midX := inWin.X + inWin.W/2
-		midY := inWin.Y + inWin.H/2
-
-		screens, _, _ := purego.SyscallN(testMsgSendAddr, uintptr(objc.GetClass("NSScreen")), uintptr(objc.RegisterName("screens")))
-		screenH := 900.0
-		if screens != 0 {
-			cnt, _, _ := purego.SyscallN(testMsgSendAddr, screens, uintptr(objc.RegisterName("count")))
-			if cnt > 0 {
-				primary, _, _ := purego.SyscallN(testMsgSendAddr, screens, uintptr(objc.RegisterName("objectAtIndex:")), 0)
-				if primary != 0 {
-					screenH = testMsgRect(objc.ID(primary), objc.RegisterName("frame")).H
-				}
-			}
-		}
-		cgEventSetLocation(cg, midX, screenH-midY)
-		cgEventSetIntField(cg, 96, int64(deltaY)) // kCGScrollWheelEventPointDeltaAxis1
-		cgEventSetIntField(cg, 99, 2)             // kCGScrollPhaseChanged -> NSEventPhaseChanged
-		nsEventCls := uintptr(objc.GetClass("NSEvent"))
-		ev, _, _ := purego.SyscallN(testMsgSendAddr, nsEventCls, uintptr(objc.RegisterName("eventWithCGEvent:")), cg)
-		if ev != 0 {
-			purego.SyscallN(testMsgSendAddr, wkView, uintptr(objc.RegisterName("scrollWheel:")), ev)
-		}
-	})
+	if err := engine.DarwinSendSyntheticScrollEventForTest(wkView, deltaY); err != nil {
+		t.Fatalf("DarwinSendSyntheticScrollEventForTest: %v", err)
+	}
 }
 
 func TestDarwinCreateCloseStressAndWindowClose(t *testing.T) {

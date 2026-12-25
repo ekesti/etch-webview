@@ -3,13 +3,13 @@ module ekesti.dev/etch-webview
 go 1.27.3
 
 require (
+	ekesti.dev/c0 v0.0.0-20261221142625-4389fdeed2f3
 	ekesti.dev/etch v1.0.0-alpha.6.0.20261225150054-3ff6fdd085bb
 	github.com/ebitengine/purego v0.11.1
 	golang.org/x/sys v0.48.0
 )
 
 require (
-	ekesti.dev/c0 v0.0.0-20261221142625-4389fdeed2f3 // indirect
 	ekesti.dev/wlx v0.0.0-20261223072607-f306b3a4df8f // indirect
 	github.com/go-text/typesetting v0.3.5 // indirect
 	github.com/godbus/dbus/v5 v5.2.4 // indirect
