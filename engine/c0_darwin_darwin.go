@@ -57,6 +57,36 @@ func init() {
 	darwinMsgSetFloat = func(obj darwinID, sel objc.SEL, v float64) {
 		c0rt.ReenterGPFP(uintptr(darwinMsgSendAddr), [6]uintptr{uintptr(obj), uintptr(sel)}, [8]uint64{math.Float64bits(v)})
 	}
+	darwinMsgSetPoint = func(obj darwinID, sel objc.SEL, pt darwinPoint) {
+		if runtime.GOARCH == "amd64" {
+			_c0_hf := c0rt.Acquire()
+			_c0_hf.Frame = c0rt.Frame{Fn: uintptr(darwinMsgSendAddr), Flags: c0rt.FlagsXMM(2), GP: [8]uintptr{uintptr(obj), uintptr(sel)}, FP: [8]uint64{c0rt.ReadU64(unsafe.Pointer(&pt), 0, 8), c0rt.ReadU64(unsafe.Pointer(&pt), 8, 8)}}
+			_c0_hf.Exec()
+			c0rt.Release(_c0_hf)
+		} else {
+			_c0_hf := c0rt.Acquire()
+			_c0_hf.Frame = c0rt.Frame{Fn: uintptr(darwinMsgSendAddr), GP: [8]uintptr{uintptr(obj), uintptr(sel)}, FP: [8]uint64{c0rt.ReadU64(unsafe.Pointer(&pt), 0, 8), c0rt.ReadU64(unsafe.Pointer(&pt), 8, 8)}}
+			_c0_hf.Exec()
+			c0rt.Release(_c0_hf)
+		}
+	}
+	darwinMsgPointToID = func(obj darwinID, sel objc.SEL, pt darwinPoint) darwinID {
+		if runtime.GOARCH == "amd64" {
+			_c0_hf := c0rt.Acquire()
+			_c0_hf.Frame = c0rt.Frame{Fn: uintptr(darwinMsgSendAddr), Flags: c0rt.FlagsXMM(2), GP: [8]uintptr{uintptr(obj), uintptr(sel)}, FP: [8]uint64{c0rt.ReadU64(unsafe.Pointer(&pt), 0, 8), c0rt.ReadU64(unsafe.Pointer(&pt), 8, 8)}}
+			_c0_hf.Exec()
+			_c0_ret := darwinID(_c0_hf.GR[0])
+			c0rt.Release(_c0_hf)
+			return _c0_ret
+		} else {
+			_c0_hf := c0rt.Acquire()
+			_c0_hf.Frame = c0rt.Frame{Fn: uintptr(darwinMsgSendAddr), GP: [8]uintptr{uintptr(obj), uintptr(sel)}, FP: [8]uint64{c0rt.ReadU64(unsafe.Pointer(&pt), 0, 8), c0rt.ReadU64(unsafe.Pointer(&pt), 8, 8)}}
+			_c0_hf.Exec()
+			_c0_ret := darwinID(_c0_hf.GR[0])
+			c0rt.Release(_c0_hf)
+			return _c0_ret
+		}
+	}
 	darwinMsgColor = func(cls darwinID, sel objc.SEL, r float64, g float64, b float64, a float64) darwinID {
 		_c0_gr, _ := c0rt.ReenterGPFP(uintptr(darwinMsgSendAddr), [6]uintptr{uintptr(cls), uintptr(sel)}, [8]uint64{math.Float64bits(r), math.Float64bits(g), math.Float64bits(b), math.Float64bits(a)})
 		return darwinID(_c0_gr)
@@ -83,6 +113,26 @@ func init() {
 	darwinMsgDateSince = func(cls darwinID, sel objc.SEL, seconds float64) darwinID {
 		_c0_gr, _ := c0rt.ReenterGPFP(uintptr(darwinMsgSendAddr), [6]uintptr{uintptr(cls), uintptr(sel)}, [8]uint64{math.Float64bits(seconds)})
 		return darwinID(_c0_gr)
+	}
+	darwinMsgMouseEvent = func(cls darwinID, sel objc.SEL, typ uint64, loc darwinPoint, flags uint64, ts float64, winNum int64, ctx darwinID, evNum int64, clickCount int64, pressure float32) darwinID {
+		if runtime.GOARCH == "amd64" {
+			_c0_hf := c0rt.Acquire()
+			_c0_bp := unsafe.Pointer(&_c0_hf.Buf[0])
+			c0rt.WriteU64(_c0_bp, 0, 8, uint64(uintptr(evNum)))
+			c0rt.WriteU64(_c0_bp, 8, 8, uint64(uintptr(clickCount)))
+			_c0_hf.Frame = c0rt.Frame{Fn: uintptr(darwinMsgSendAddr), Flags: c0rt.FlagsXMM(4), GP: [8]uintptr{uintptr(cls), uintptr(sel), uintptr(typ), uintptr(flags), uintptr(winNum), uintptr(ctx)}, FP: [8]uint64{c0rt.ReadU64(unsafe.Pointer(&loc), 0, 8), c0rt.ReadU64(unsafe.Pointer(&loc), 8, 8), math.Float64bits(ts), uint64(math.Float32bits(pressure))}, Stack: _c0_bp, StackSz: 16}
+			_c0_hf.Exec()
+			_c0_ret := darwinID(_c0_hf.GR[0])
+			c0rt.Release(_c0_hf)
+			return _c0_ret
+		} else {
+			_c0_hf := c0rt.Acquire()
+			_c0_hf.Frame = c0rt.Frame{Fn: uintptr(darwinMsgSendAddr), GP: [8]uintptr{uintptr(cls), uintptr(sel), uintptr(typ), uintptr(flags), uintptr(winNum), uintptr(ctx), uintptr(evNum), uintptr(clickCount)}, FP: [8]uint64{c0rt.ReadU64(unsafe.Pointer(&loc), 0, 8), c0rt.ReadU64(unsafe.Pointer(&loc), 8, 8), math.Float64bits(ts), uint64(math.Float32bits(pressure))}}
+			_c0_hf.Exec()
+			_c0_ret := darwinID(_c0_hf.GR[0])
+			c0rt.Release(_c0_hf)
+			return _c0_ret
+		}
 	}
 	darwinCFGetTypeID = func(cf uintptr) uintptr { return c0rt.GP1(uintptr(darwinSymCFGetTypeID), cf) }
 	darwinCFBooleanGetTypeID = func() uintptr { return c0rt.GP0(uintptr(darwinSymCFBooleanGetTypeID)) }

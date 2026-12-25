@@ -100,6 +100,23 @@ func ensureDarwinClasses() error {
 					darwinSendSuper(self, "EtchWKWebView", cmd)
 				}
 			}),
+			// Etch's leaveEmbeddedView sends a synthetic NSEventTypeMouseExited
+			// (trackingArea == nil, location far outside the view) directly to
+			// WKWebView when an Etch Cover/popover intercepts the pointer or
+			// appears over a stationary cursor. On modern macOS WebKit, WKWebView
+			// inherits NSResponder's no-op mouseExited: and routes tracking-area
+			// events through an internal WKMouseTrackingObserver that drops exits
+			// once a sibling overlay owns hitTest:. Forwarding synthetic exits to
+			// _simulateMouseExit: invokes WebViewImpl::mouseExited directly so
+			// WebKit clears CSS :hover and fires JS mouseleave/pointerout cleanly.
+			darwinMethod("mouseExited:", func(self darwinID, cmd objc.SEL, ev darwinID) {
+				const nsEventTypeMouseExited = 9
+				if ev != 0 && darwinSendInt(ev, "type") == nsEventTypeMouseExited && darwinSend(ev, "trackingArea") == 0 && darwinRespondsTo(self, "_simulateMouseExit:") {
+					darwinSend(self, "_simulateMouseExit:", uintptr(ev))
+					return
+				}
+				darwinSendSuper(self, "EtchWKWebView", cmd, uintptr(ev))
+			}),
 		}); err != nil {
 			darwinClassesErr = err
 			return

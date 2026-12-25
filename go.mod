@@ -4,7 +4,7 @@ go 1.27.3
 
 require (
 	ekesti.dev/c0 v0.0.0-20261221142625-4389fdeed2f3
-	ekesti.dev/etch v1.0.0-alpha.6.0.20261225150054-3ff6fdd085bb
+	ekesti.dev/etch v1.0.0-alpha.6.0.20261225190045-20cf136a0876
 	github.com/ebitengine/purego v0.11.1
 	golang.org/x/sys v0.48.0
 )

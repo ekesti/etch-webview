@@ -5,9 +5,13 @@
 package view
 
 import (
+	"bytes"
 	"context"
+	"image"
+	"image/png"
 	"slices"
 	"sync"
+	"time"
 
 	"ekesti.dev/etch"
 
@@ -15,6 +19,8 @@ import (
 	"ekesti.dev/etch-webview/engine"
 	"ekesti.dev/etch-webview/protocol"
 )
+
+const defaultSnapshotTimeout = 3 * time.Second
 
 // Options configures WebView creation.
 type Options struct {
@@ -177,6 +183,7 @@ func newWebView(opts Options, create func(protocol.Options, protocol.Callbacks) 
 	wv.backend = be
 	wv.mu.Unlock()
 	close(readyCh)
+	wv.attachSnapshotter()
 	return wv, nil
 }
 
@@ -214,12 +221,45 @@ func deriveTrustedOrigins(opts protocol.Options) []string {
 // NewWithBackend constructs a WebView around a custom or mock engine.Backend.
 func NewWithBackend(be engine.Backend, br *bridge.Bridge) *WebView {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &WebView{
+	wv := &WebView{
 		backend: be,
 		bridge:  br,
 		ctx:     ctx,
 		cancel:  cancel,
 	}
+	wv.attachSnapshotter()
+	return wv
+}
+
+// attachSnapshotter registers an automatic etch.NativeViewSnapshotter on the
+// backend's *etch.NativeView (when present) so Window.Capture() and
+// `etch ctl screenshot` seamlessly composite live WebView pixels under Etch UI.
+func (w *WebView) attachSnapshotter() {
+	nv := w.NativeView()
+	if nv == nil || nv.IsDestroyed() {
+		return
+	}
+	nv.SetSnapshotter(func(ctx context.Context) (image.Image, error) {
+		if w.IsClosed() {
+			return nil, protocol.ErrClosed
+		}
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, defaultSnapshotTimeout)
+			defer cancel()
+		}
+		raw, err := w.CapturePNG(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if len(raw) == 0 {
+			return nil, nil
+		}
+		return png.Decode(bytes.NewReader(raw))
+	})
 }
 
 // Bridge returns the WebView's JS <-> Go RPC and event bridge.
@@ -276,6 +316,7 @@ func (w *WebView) markBackendClosed() {
 		return
 	}
 	w.closed = true
+	be := w.backend
 	cancel := w.cancel
 	br := w.bridge
 	offWin := w.offWinClosed
@@ -283,6 +324,11 @@ func (w *WebView) markBackendClosed() {
 	w.backend = nil
 	w.mu.Unlock()
 
+	if be != nil {
+		if nv := be.NativeView(); nv != nil && !nv.IsDestroyed() {
+			nv.SetSnapshotter(nil)
+		}
+	}
 	if offWin != nil {
 		offWin()
 	}
@@ -543,6 +589,11 @@ func (w *WebView) Close() error {
 	}
 	if cancel != nil {
 		cancel()
+	}
+	if be != nil {
+		if nv := be.NativeView(); nv != nil && !nv.IsDestroyed() {
+			nv.SetSnapshotter(nil)
+		}
 	}
 	if tb, ok := be.(engine.TextureBackend); ok {
 		tb.SetOnFrame(nil)

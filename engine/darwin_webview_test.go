@@ -926,8 +926,9 @@ func TestDarwinCreateCloseStressAndWindowClose(t *testing.T) {
 		var closedCount atomic.Int32
 		loadCh := make(chan protocol.LoadEvent, 8)
 		be, err := engine.New(host.win, protocol.Options{
-			HTML:      fmt.Sprintf(`<!doctype html><html><head><title>Stress %d</title></head><body>#%d</body></html>`, i, i),
-			Ephemeral: true,
+			HTML:                 fmt.Sprintf(`<!doctype html><html><head><title>Stress %d</title></head><body>#%d</body></html>`, i, i),
+			Ephemeral:            true,
+			BackgroundThrottling: protocol.ThrottlingDisabled,
 		}, protocol.Callbacks{
 			OnLoadChanged: func(ev protocol.LoadEvent) { loadCh <- ev },
 			OnClosed:      func() { closedCount.Add(1) },
@@ -1287,5 +1288,317 @@ func TestDarwinBackgroundColorAndCapturePNGEdgeCases(t *testing.T) {
 	}
 	if err := be.SetBackgroundColor("#112233"); !errors.Is(err, protocol.ErrClosed) {
 		t.Fatalf("SetBackgroundColor after Close = %v, want ErrClosed", err)
+	}
+}
+
+func TestDarwinCompositedWindowCapture(t *testing.T) {
+	const (
+		winW = 360
+		winH = 260
+	)
+	wvState := ui.NewState[*view.WebView](nil)
+
+	root := ui.New(func(c *ui.Ctx) {
+		wv := wvState.Get(c)
+		ui.Box(c).Fill().Bg(ui.Hex(0x112233)).Body(func() {
+			ui.Col(c).Fill().Body(func() {
+				// Solid blue Etch header bar (Y: 0..50).
+				ui.Box(c).W(ui.Fill).H(ui.Px(50)).Bg(ui.Hex(0x1144ee))
+				// Live WKWebView filling remaining viewport (Y: 50..260).
+				ui.Box(c).Fill().Body(func() {
+					if wv != nil && !wv.IsClosed() {
+						view.Render(c, wv).Fill()
+					}
+				})
+			})
+			// Solid green Etch overlay painted directly OVER the right half of WKWebView.
+			ui.Box(c).
+				Pos(200, 110).
+				Size(ui.Px(100), ui.Px(80)).
+				Bg(ui.Hex(0x22dd44)).
+				Input(ui.Input{Opaque: true})
+		})
+	})
+
+	win, err := etch.NewWindow(etch.WindowOptions{
+		Title:   "CompositedCaptureTest",
+		Width:   winW,
+		Height:  winH,
+		Hidden:  true,
+		Content: root.Content(),
+	})
+	if err != nil {
+		t.Fatalf("etch.NewWindow: %v", err)
+	}
+	defer win.Destroy()
+
+	loadCh := make(chan protocol.LoadEvent, 16)
+	wv, err := view.New(win, view.Options{
+		Options: protocol.Options{
+			HTML:                 `<!doctype html><html><body style="margin:0;width:100vw;height:100vh;background:#ee2233"></body></html>`,
+			Ephemeral:            true,
+			BackgroundThrottling: protocol.ThrottlingDisabled,
+		},
+		Callbacks: protocol.Callbacks{
+			OnLoadChanged: func(ev protocol.LoadEvent) { loadCh <- ev },
+		},
+	})
+	if err != nil {
+		t.Fatalf("view.New: %v", err)
+	}
+	defer wv.Close()
+
+	wvState.Set(wv)
+	win.Update(func() {})
+	waitForLoadFinished(t, loadCh)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	// Wait until WKWebView has laid out and painted its crimson page.
+	waitUntil(t, 5*time.Second, "WKWebView painted crimson", func() bool {
+		win.Update(func() {})
+		raw, err := wv.CapturePNG(ctx)
+		if err != nil || len(raw) == 0 {
+			return false
+		}
+		img, err := png.Decode(bytes.NewReader(raw))
+		if err != nil {
+			return false
+		}
+		b := img.Bounds()
+		if b.Dx() <= 0 || b.Dy() <= 0 {
+			return false
+		}
+		r, g, bl, a := img.At(b.Min.X+b.Dx()/2, b.Min.Y+b.Dy()/2).RGBA()
+		return uint8(r>>8) > 190 && uint8(g>>8) < 80 && uint8(bl>>8) < 100 && uint8(a>>8) > 240
+	})
+
+	// Capture full window via Etch Window.Capture() — view.New automatically wired
+	// nv.SetSnapshotter so live WKWebView pixels composite beneath Etch's overlay!
+	var lastMsg string
+	waitUntil(t, 5*time.Second, "composited win.Capture includes Etch header + WKWebView + Etch overlay", func() bool {
+		win.Update(func() {})
+		capPNG, err := win.Capture()
+		if err != nil || len(capPNG) == 0 {
+			lastMsg = fmt.Sprintf("win.Capture err=%v len=%d", err, len(capPNG))
+			return false
+		}
+		img, err := png.Decode(bytes.NewReader(capPNG))
+		if err != nil {
+			lastMsg = fmt.Sprintf("png.Decode err=%v", err)
+			return false
+		}
+		b := img.Bounds()
+		if b.Dx() < winW || b.Dy() < winH {
+			lastMsg = fmt.Sprintf("bounds=%v too small", b)
+			return false
+		}
+		sample := func(dipX, dipY float64) (uint8, uint8, uint8, uint8) {
+			px := b.Min.X + int(dipX*float64(b.Dx())/float64(winW))
+			py := b.Min.Y + int(dipY*float64(b.Dy())/float64(winH))
+			r, g, bl, a := img.At(px, py).RGBA()
+			return uint8(r >> 8), uint8(g >> 8), uint8(bl >> 8), uint8(a >> 8)
+		}
+
+		// 1. Etch blue header bar at (180, 25).
+		hr, hg, hb, ha := sample(180, 25)
+		headerOK := hr < 90 && hg < 110 && hb > 180 && ha > 240
+		// 2. Uncovered live WKWebView crimson pixel at (80, 150).
+		wr, wg, wb, wa := sample(80, 150)
+		webOK := wr > 190 && wg < 80 && wb < 100 && wa > 240
+		// 3. Etch green overlay painted ON TOP OF WKWebView at (250, 150).
+		or, og, ob, oa := sample(250, 150)
+		overlayOK := or < 100 && og > 180 && ob < 110 && oa > 240
+
+		lastMsg = fmt.Sprintf("header=(%d,%d,%d,%d) web=(%d,%d,%d,%d) overlay=(%d,%d,%d,%d)",
+			hr, hg, hb, ha, wr, wg, wb, wa, or, og, ob, oa)
+		return headerOK && webOK && overlayOK
+	})
+	_ = lastMsg
+
+	// Closing WebView clears snapshotter cleanly and subsequent Capture does not fail/panic.
+	if err := wv.Close(); err != nil {
+		t.Fatalf("wv.Close: %v", err)
+	}
+	win.Update(func() {})
+	if _, err := win.Capture(); err != nil {
+		t.Fatalf("win.Capture after wv.Close: %v", err)
+	}
+}
+
+func TestDarwinCoversHoverIsolationInLiveWKWebView(t *testing.T) {
+	const (
+		winW = 360
+		winH = 260
+	)
+	wvState := ui.NewState[*view.WebView](nil)
+	showCover := ui.NewState(true)
+	showFullCover := ui.NewState(false)
+	var coverHovered atomic.Bool
+
+	root := ui.New(func(c *ui.Ctx) {
+		wv := wvState.Get(c)
+		covered := showCover.Get(c)
+		fullCovered := showFullCover.Get(c)
+		ui.Box(c).Fill().Bg(ui.Hex(0x0f172a)).Body(func() {
+			if wv != nil && !wv.IsClosed() {
+				view.Render(c, wv).Fill()
+			}
+			if covered {
+				// Native Etch popover/overlay covering DIP (160..320, 60..200).
+				ui.Box(c).
+					Pos(160, 60).
+					Size(ui.Px(160), ui.Px(140)).
+					Bg(ui.Hex(0x1e293b)).
+					Input(ui.Input{
+						Opaque: true,
+						OnPointerHover: func(entered bool, _ *ui.InputEvent) {
+							coverHovered.Store(entered)
+						},
+					})
+			}
+			if fullCovered {
+				// Keyboard-opened popover appearing directly over the stationary cursor at (70, 125).
+				ui.Box(c).
+					Pos(20, 60).
+					Size(ui.Px(120), ui.Px(140)).
+					Bg(ui.Hex(0x334155)).
+					Input(ui.Input{Opaque: true})
+			}
+		})
+	})
+
+	win, err := etch.NewWindow(etch.WindowOptions{
+		Title:   "CoversHoverLiveWKTest",
+		Width:   winW,
+		Height:  winH,
+		Hidden:  true,
+		Content: root.Content(),
+	})
+	if err != nil {
+		t.Fatalf("etch.NewWindow: %v", err)
+	}
+	defer win.Destroy()
+
+	loadCh := make(chan protocol.LoadEvent, 16)
+	wv, err := view.New(win, view.Options{
+		Options: protocol.Options{
+			HTML: `<!doctype html>
+<html>
+<head>
+<style>
+  html, body { margin: 0; padding: 0; width: 100vw; height: 100vh; }
+  #zone { width: 100vw; height: 100vh; background: #1e293b; }
+  #zone:hover { background: #22c55e; }
+</style>
+</head>
+<body>
+<div id="zone">full-bleed hover target</div>
+<script>
+window.__enters = 0;
+window.__leaves = 0;
+const z = document.getElementById("zone");
+z.addEventListener("mouseenter", () => { window.__enters++; });
+z.addEventListener("mouseleave", () => { window.__leaves++; });
+</script>
+</body>
+</html>`,
+			Ephemeral:            true,
+			BackgroundThrottling: protocol.ThrottlingDisabled,
+		},
+		Callbacks: protocol.Callbacks{
+			OnLoadChanged: func(ev protocol.LoadEvent) { loadCh <- ev },
+		},
+	})
+	if err != nil {
+		t.Fatalf("view.New: %v", err)
+	}
+	defer wv.Close()
+
+	wvState.Set(wv)
+	win.Update(func() {})
+	waitForLoadFinished(t, loadCh)
+
+	handles, ok := macos.EmbeddedViewHandles(wv.NativeView())
+	if !ok || handles.NSWindow == 0 || handles.NSView == 0 {
+		t.Fatalf("EmbeddedViewHandles = (%+v, %v), want non-zero NSWindow/NSView", handles, ok)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	waitUntil(t, 3*time.Second, "WKWebView laid out", func() bool {
+		win.Update(func() {})
+		okStr, err := wv.EvalResult(ctx, `window.innerWidth > 0 && window.innerHeight > 0`)
+		return err == nil && okStr == "true"
+	})
+
+	// Configure invisible active key window so WebKit's FocusController is active
+	// under ActivationPolicyProhibited without showing a window or stealing focus.
+	restoreWin, err := engine.DarwinPrepareOffscreenHoverWindowForTest(handles.NSWindow, handles.NSView)
+	if err != nil {
+		t.Fatalf("DarwinPrepareOffscreenHoverWindowForTest: %v", err)
+	}
+	defer restoreWin()
+	wv.Focus()
+	win.Update(func() {})
+
+	waitUntil(t, 3*time.Second, "WKWebView document active", func() bool {
+		focused, err := wv.EvalResult(ctx, `document.hasFocus()`)
+		return err == nil && focused == "true"
+	})
+
+	isHovered := func() (bool, error) {
+		raw, err := wv.EvalResult(ctx, `document.getElementById("zone").matches(":hover")`)
+		return raw == "true", err
+	}
+
+	// 1. Move pointer onto uncovered left side of full-bleed WKWebView (60, 120) -> CSS :hover activates!
+	waitUntil(t, 4*time.Second, "WKWebView :hover true when uncovered", func() bool {
+		_ = engine.DarwinSendMouseMovedForTest(handles.NSWindow, handles.NSView, 60, 120)
+		h, err := isHovered()
+		return err == nil && h
+	})
+
+	// 2. Move pointer onto the Etch overlay Cover (240, 120) -> ONLY [nsWin sendEvent:]
+	//    runs; Etch intercepts mouseMoved:, emits synthetic mouseExited: to EtchWKWebView
+	//    (which forwards to _simulateMouseExit:), so even a full-bleed 100vw x 100vh
+	//    element clears CSS :hover immediately and fires JS mouseleave while Etch overlay
+	//    receives hover!
+	if err := engine.DarwinSendMouseMovedForTest(handles.NSWindow, handles.NSView, 240, 120); err != nil {
+		t.Fatalf("send mouseMoved over cover: %v", err)
+	}
+	waitUntil(t, 4*time.Second, "WKWebView :hover false under Etch Cover", func() bool {
+		h, err := isHovered()
+		return err == nil && !h
+	})
+	waitUntil(t, 2*time.Second, "Etch overlay received hover", func() bool {
+		return coverHovered.Load()
+	})
+	leavesJSON, err := wv.EvalResult(ctx, `window.__leaves`)
+	if err != nil || leavesJSON == "0" {
+		t.Fatalf("expected JS mouseleave event inside WKWebView under Cover, got leaves=%q err=%v", leavesJSON, err)
+	}
+
+	// 3. Move pointer back off the Cover onto uncovered WKWebView (70, 125) -> :hover resumes!
+	waitUntil(t, 4*time.Second, "WKWebView :hover resumes when leaving Cover", func() bool {
+		_ = engine.DarwinSendMouseMovedForTest(handles.NSWindow, handles.NSView, 70, 125)
+		h, err := isHovered()
+		return err == nil && h
+	})
+
+	// 4. Open a Cover directly over the stationary cursor at (70, 125) without moving
+	//    the mouse -> Etch PlaceViews syncEmbeddedHoverAfterPlace emits synthetic
+	//    mouseExited: so WKWebView :hover clears immediately!
+	showFullCover.Set(true)
+	win.Update(func() {})
+	waitUntil(t, 4*time.Second, "WKWebView :hover clears when keyboard-opened Cover appears over stationary cursor", func() bool {
+		h, err := isHovered()
+		return err == nil && !h
+	})
+	leavesJSON2, err := wv.EvalResult(ctx, `window.__leaves`)
+	if err != nil || leavesJSON2 != "2" {
+		t.Fatalf("expected 2 JS mouseleave events (pointer move + keyboard cover), got leaves=%q err=%v", leavesJSON2, err)
 	}
 }
