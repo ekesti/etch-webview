@@ -17,6 +17,7 @@ const modulePrefix = "ekesti.dev/etch-webview/"
 // TestLayerImportDAG enforces the strict bottom-up package boundaries of etch-webview:
 //   - protocol: stdlib only
 //   - bridge: protocol + stdlib only
+//   - cmd: protocol, bridge + stdlib only (never engine, view, or ekesti.dev/etch/*)
 //   - engine: protocol, bridge + public ekesti.dev/etch/* (never etch/internal/*, never etch/ui)
 //   - view: protocol, bridge, engine + public ekesti.dev/etch/* (never etch/internal/*)
 //   - examples/*: never imports ekesti.dev/etch/internal/*
@@ -26,6 +27,7 @@ func TestLayerImportDAG(t *testing.T) {
 	allowed := map[string][]string{
 		"protocol": {},
 		"bridge":   {"protocol"},
+		"cmd":      {"protocol", "bridge"},
 		"engine":   {"protocol", "bridge"},
 		"view":     {"protocol", "bridge", "engine"},
 	}
