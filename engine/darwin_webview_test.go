@@ -139,6 +139,24 @@ func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() boo
 	t.Fatalf("timed out waiting for %s", desc)
 }
 
+func waitUntilDiag(t *testing.T, timeout time.Duration, desc string, cond func() (bool, string)) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	var last string
+	for time.Now().Before(deadline) {
+		ok, diag := cond()
+		if ok {
+			return
+		}
+		last = diag
+		time.Sleep(15 * time.Millisecond)
+	}
+	if last != "" {
+		t.Fatalf("timed out waiting for %s (last: %s)", desc, last)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
 func TestDarwinProbe(t *testing.T) {
 	info := engine.Probe()
 	if info.Engine != "WKWebView" {
@@ -1321,11 +1339,12 @@ func TestDarwinCompositedWindowCapture(t *testing.T) {
 	})
 
 	win, err := etch.NewWindow(etch.WindowOptions{
-		Title:   "CompositedCaptureTest",
-		Width:   winW,
-		Height:  winH,
-		Hidden:  true,
-		Content: root.Content(),
+		Title:          "CompositedCaptureTest",
+		Width:          winW,
+		Height:         winH,
+		UseContentSize: true,
+		Hidden:         true,
+		Content:        root.Content(),
 	})
 	if err != nil {
 		t.Fatalf("etch.NewWindow: %v", err)
@@ -1376,23 +1395,19 @@ func TestDarwinCompositedWindowCapture(t *testing.T) {
 
 	// Capture full window via Etch Window.Capture() — view.New automatically wired
 	// nv.SetSnapshotter so live WKWebView pixels composite beneath Etch's overlay!
-	var lastMsg string
-	waitUntil(t, 5*time.Second, "composited win.Capture includes Etch header + WKWebView + Etch overlay", func() bool {
+	waitUntilDiag(t, 5*time.Second, "composited win.Capture includes Etch header + WKWebView + Etch overlay", func() (bool, string) {
 		win.Update(func() {})
 		capPNG, err := win.Capture()
 		if err != nil || len(capPNG) == 0 {
-			lastMsg = fmt.Sprintf("win.Capture err=%v len=%d", err, len(capPNG))
-			return false
+			return false, fmt.Sprintf("win.Capture err=%v len=%d", err, len(capPNG))
 		}
 		img, err := png.Decode(bytes.NewReader(capPNG))
 		if err != nil {
-			lastMsg = fmt.Sprintf("png.Decode err=%v", err)
-			return false
+			return false, fmt.Sprintf("png.Decode err=%v", err)
 		}
 		b := img.Bounds()
 		if b.Dx() < winW || b.Dy() < winH {
-			lastMsg = fmt.Sprintf("bounds=%v too small", b)
-			return false
+			return false, fmt.Sprintf("bounds=%v want >= %dx%d", b, winW, winH)
 		}
 		sample := func(dipX, dipY float64) (uint8, uint8, uint8, uint8) {
 			px := b.Min.X + int(dipX*float64(b.Dx())/float64(winW))
@@ -1411,11 +1426,10 @@ func TestDarwinCompositedWindowCapture(t *testing.T) {
 		or, og, ob, oa := sample(250, 150)
 		overlayOK := or < 100 && og > 180 && ob < 110 && oa > 240
 
-		lastMsg = fmt.Sprintf("header=(%d,%d,%d,%d) web=(%d,%d,%d,%d) overlay=(%d,%d,%d,%d)",
-			hr, hg, hb, ha, wr, wg, wb, wa, or, og, ob, oa)
-		return headerOK && webOK && overlayOK
+		diag := fmt.Sprintf("bounds=%v header=(%d,%d,%d,%d) web=(%d,%d,%d,%d) overlay=(%d,%d,%d,%d)",
+			b, hr, hg, hb, ha, wr, wg, wb, wa, or, og, ob, oa)
+		return headerOK && webOK && overlayOK, diag
 	})
-	_ = lastMsg
 
 	// Closing WebView clears snapshotter cleanly and subsequent Capture does not fail/panic.
 	if err := wv.Close(); err != nil {
@@ -1470,11 +1484,12 @@ func TestDarwinCoversHoverIsolationInLiveWKWebView(t *testing.T) {
 	})
 
 	win, err := etch.NewWindow(etch.WindowOptions{
-		Title:   "CoversHoverLiveWKTest",
-		Width:   winW,
-		Height:  winH,
-		Hidden:  true,
-		Content: root.Content(),
+		Title:          "CoversHoverLiveWKTest",
+		Width:          winW,
+		Height:         winH,
+		UseContentSize: true,
+		Hidden:         true,
+		Content:        root.Content(),
 	})
 	if err != nil {
 		t.Fatalf("etch.NewWindow: %v", err)
