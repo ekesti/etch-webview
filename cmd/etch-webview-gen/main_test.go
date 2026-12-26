@@ -664,10 +664,6 @@ func findTSC() string {
 	if p, err := exec.LookPath("tsc"); err == nil {
 		return p
 	}
-	const localFallback = "/Users/caelyreth/Craftbench/Ekesti/alias/node_modules/.bin/tsc"
-	if _, err := os.Stat(localFallback); err == nil {
-		return localFallback
-	}
 	return ""
 }
 
