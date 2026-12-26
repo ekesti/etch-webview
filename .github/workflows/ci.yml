@@ -6,6 +6,8 @@ on:
       - main
     paths:
       - "**/*.go"
+      - "bridge/bridge.d.ts"
+      - "examples/**/*.ts"
       - "go.mod"
       - "go.sum"
       - ".github/workflows/ci.yml"
@@ -14,6 +16,8 @@ on:
       - main
     paths:
       - "**/*.go"
+      - "bridge/bridge.d.ts"
+      - "examples/**/*.ts"
       - "go.mod"
       - "go.sum"
       - ".github/workflows/ci.yml"
@@ -53,6 +57,9 @@ jobs:
 
       - name: check architecture & c0 FFI hygiene guards
         run: go test -v -count=1 -run 'TestLayerImportDAG|TestEngineNoStaleFFI' .
+
+      - name: check generated bridge bindings & TypeScript drift
+        run: go run ./cmd/etch-webview-gen -dir ./examples/app-bridge -go ./examples/app-bridge/contract_webview_gen.go -ts ./examples/app-bridge/web/bridge.generated.ts -check
 
       - name: build & vet linux/amd64
         run: |

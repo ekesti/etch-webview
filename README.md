@@ -16,7 +16,9 @@ A pure-Go (`CGO_ENABLED=0`), strictly layered system WebView library for [Etch](
 ### Packages
 
 - `protocol` — Platform-agnostic WebView options, callbacks, CSS color parser (`light-dark()`), RFC 6454 origin matching, off-main-thread custom URI scheme HTTP runner with bounded in-process redirect following, `WithCSP` security middleware, JS evaluation helpers, and the `Page` interface (Go stdlib only).
-- `bridge` — Embedded `bridge.js` bootstrap and concurrency-safe bidirectional JS ↔ Go RPC/event bridge (`protocol` + stdlib only).
+- `bridge` — Embedded `bridge.js` bootstrap, static `bridge.d.ts` (`bridge.BridgeDTS`), typed RPC/event descriptors + `Contract` registry, and concurrency-safe bidirectional JS ↔ Go bridge (`protocol` + stdlib only).
+- `bridge/tsgen` — Shared Go-to-TypeScript Schema IR, runtime `Contract` reflection builder (`FromContract` / `GenerateFromContract`), and strict TypeScript emitter (`EmitTS`, `WriteFile`, `CheckFile`).
+- `cmd/etch-webview-gen` — Pure-stdlib compile-time Go interface → Go bindings & TypeScript client generator CLI (`//go:generate`, `-check` CI drift guard).
 - `engine` — Platform backend registry (`Probe`, `New`, `NewHeadless`), `Backend`, and optional `TextureBackend` / `CompositionBackend` / `TextureFrame` contracts (`WKWebView`, `WebView2`, `WPEWebKit`).
 - `view` — Ergonomic `WebView` controller (`io.Closer` for `ui.Use`, zero-race `InitBridge`, automatic `NativeView.SetSnapshotter`) and `view.Render` Etch component supporting `ui.NativeView`, zero-copy `ui.Texture`, in-place `ui.Image` updates, inline IME composition, input forwarding, and `Fallback` UI.
 
@@ -64,10 +66,31 @@ view.Render(c, wv, view.RenderOptions{
 }).Fill().Radius(12).Clip(ui.ClipRounded)
 ```
 
+### Typed Bridge & TypeScript Codegen
+
+`etch-webview` ships three complementary layers for end-to-end Go ↔ TypeScript type safety (all pure Go stdlib with zero extra dependencies):
+
+1. **Static runtime declarations (`bridge/bridge.d.ts`)** — Ambient TypeScript declarations (`EtchWebViewBridge`, `EtchWebViewCallOptions`, and `Window.__etchWebView`) matching `bridge/bridge.js` verbatim, also embedded in Go as `bridge.BridgeDTS`.
+2. **Option 1 — Compile-time Go interface codegen (`cmd/etch-webview-gen`)** — Annotate Go interfaces with doc directives (`//webview:host`, `//webview:client`, `//webview:events`, `//webview:client-events`, optional `prefix=...`, `name=...`, per-method `//webview:name`, and automatic or `//webview:enum` enum detection) and run via `//go:generate`:
+
+   ```go
+   //go:generate go run ekesti.dev/etch-webview/cmd/etch-webview-gen -dir . -go contract_webview_gen.go -ts web/bridge.generated.ts
+
+   //webview:host name=AppBridge
+   type AppHost interface {
+   	Greet(ctx context.Context, req GreetReq) (GreetResp, error)
+   }
+   ```
+
+   Generates typed `bridge.Method`/`ClientMethod`/`HostEvent`/`ClientEvent` descriptors, `Bind*` / `New*` Go helpers, a `<Name>Contract()` runtime builder, and a strict TypeScript client (`createAppBridge()`). Pass `-check` in CI to fail on generated file drift, or `-include-ambient=false` if `bridge/bridge.d.ts` is already in your `tsconfig.json`.
+3. **Option 2 — Runtime typed contracts (`bridge.Contract` + `bridge/tsgen`)** — Define typed descriptors directly in Go (`bridge.NewMethod`, `bridge.NewClientMethod`, `bridge.NewHostEvent`, `bridge.NewClientEvent`, `bridge.AddEnum`, `bridge.Void`) and register them on a `*bridge.Contract`, then call `tsgen.GenerateFromContract(contract, tsgen.Options{})` (with `tsgen.WriteFile` / `tsgen.CheckFile`).
+
+Both Option 1 and Option 2 target the same `bridge/tsgen` Schema IR and emitter (`tsgen.EmitTS`), producing byte-for-byte identical TypeScript that passes `tsc --noEmit --strict`.
+
 ### Examples
 
 - `go run ./examples/basic` — Navigation toolbar, zoom controls, DevTools toggle, rounded WebView frame, and runtime probe fallback.
-- `go run ./examples/app-bridge` — Custom secure `app://` `embed.FS` scheme, transparent surface compositing, typed Go ↔ JS RPC (`BindFunc`, `Invoke`, `Emit`, `OnEvent`), PNG snapshots, and an Etch Portal popover overlaying the live WebView.
+- `go run ./examples/app-bridge` — Custom secure `app://` `embed.FS` scheme, transparent surface compositing, compile-time generated typed Go ↔ JS RPC & event bindings (`contract.go` → `contract_webview_gen.go` + `web/bridge.generated.ts`), PNG snapshots, and an Etch Portal popover overlaying the live WebView.
 
 ### Verification
 
