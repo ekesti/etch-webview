@@ -77,3 +77,14 @@ CGO_ENABLED=0 go vet ./...
 CGO_ENABLED=0 go test -count=1 ./...
 CGO_ENABLED=1 go test -race -count=1 ./...
 ```
+
+### Development (Nix & direnv)
+
+Run `direnv allow` (loads `.envrc` via `use flake` with optional local overrides in `.envrc.local`), or enter a shell directly:
+
+- `nix develop` — Fast cached Go 1.27 + Etch/Vulkan + Linux WPE runtime libraries (`LD_LIBRARY_PATH`, `GIO_EXTRA_MODULES`, `bubblewrap`, `xdg-dbus-proxy`, and auto-discovery of `~/.local/wpe`).
+- `nix develop .#wpe` *(Linux)* — Self-contained NixOS/Linux shell wiring the flake's `packages.<system>.wpewebkit` (WPE WebKit 2.54.6 with `WPEPlatform` headless/Wayland/DRM and NixOS bubblewrap sandbox paths) into `ETCH_WPE_LIB_DIR` and `WEBKIT_EXEC_PATH`.
+- `nix develop .#headless` *(Linux)* — Offscreen/SSH testing shell (`WAYLAND_DISPLAY`/`DISPLAY` unset, `llvmpipe` software GL fallback).
+- `nix build .#wpewebkit` / `nix build .#wpe-bundle` *(Linux)* — Build WPE WebKit 2.54.6 or a `$ORIGIN/wpe` runtime bundle directory (also exported via `overlays.default`).
+
+Helper commands inside the dev shell: `wv-probe` (runtime + `engine.Probe()` diagnostics), `wv-test [--headless] [--software] [--quick]`, `wv-cross` (all 6 `CGO_ENABLED=0` targets), and `wv-bundle-wpe` *(Linux)*.

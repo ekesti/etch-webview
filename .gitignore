@@ -8,3 +8,9 @@
 .DS_Store
 /dist/
 /build/
+/result
+/result-*
+
+# Nix / direnv local state
+/.direnv/
+/.envrc.local
