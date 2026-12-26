@@ -23,32 +23,36 @@ import (
 //go:embed web/*
 var webAssets embed.FS
 
-type greetReq struct {
-	Name string `json:"name"`
+type appBridgeHandler struct {
+	engine  string
+	counter *atomic.Int64
+	status  *ui.State[string]
 }
 
-type greetResp struct {
-	Message string `json:"message"`
-	Engine  string `json:"engine"`
+func (h *appBridgeHandler) Greet(_ context.Context, req GreetReq) (GreetResp, error) {
+	name := req.Name
+	if name == "" {
+		name = "World"
+	}
+	h.status.Set("Handled greet(" + name + ")")
+	return GreetResp{
+		Message: "Hello, " + name + " from Go!",
+		Engine:  h.engine,
+	}, nil
 }
 
-type incReq struct {
-	Delta int64 `json:"delta"`
+func (h *appBridgeHandler) Increment(_ context.Context, req IncReq) (IncResp, error) {
+	delta := req.Delta
+	if delta == 0 {
+		delta = 1
+	}
+	next := h.counter.Add(delta)
+	h.status.Set(fmt.Sprintf("Counter updated to %d", next))
+	return IncResp{Value: next}, nil
 }
 
-type incResp struct {
-	Value int64 `json:"value"`
-}
-
-type pingResp struct {
-	OK    bool   `json:"ok"`
-	Count int    `json:"count"`
-	Title string `json:"title"`
-}
-
-type telemetryEvent struct {
-	Action string `json:"action"`
-	At     int64  `json:"at"`
+func (h *appBridgeHandler) Telemetry(_ context.Context, ev TelemetryEvent) {
+	h.status.Set(fmt.Sprintf("JS event: %s", ev.Action))
 }
 
 func main() {
@@ -65,7 +69,13 @@ func main() {
 	statusState := ui.NewState("Starting app://localhost…")
 	popoverOpen := ui.NewState(false)
 	accentIndex := ui.NewState(0)
-	accents := []string{"#38bdf8", "#a78bfa", "#34d399", "#fb7185"}
+	accents := []AccentColor{AccentColorSky, AccentColorViolet, AccentColorEmerald, AccentColorRose}
+
+	handler := &appBridgeHandler{
+		engine:  info.Engine,
+		counter: &counter,
+		status:  statusState,
+	}
 
 	var popoverBtnRef ui.Ref
 
@@ -111,11 +121,12 @@ func main() {
 						if wv == nil || wv.Bridge() == nil {
 							return
 						}
+						client := NewAppClient(wv.Bridge())
 						go func() {
 							ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 							defer cancel()
-							resp, err := bridge.Invoke[pingResp](ctx, wv.Bridge(), "ping", map[string]string{
-								"note": "hello from Etch toolbar",
+							resp, err := client.Ping(ctx, PingReq{
+								Note: "hello from Etch toolbar",
 							})
 							if err != nil {
 								statusState.Set("Ping JS error: " + err.Error())
@@ -131,11 +142,11 @@ func main() {
 						next := (accentIndex.Peek() + 1) % len(accents)
 						accentIndex.Set(next)
 						color := accents[next]
-						if err := wv.Bridge().Emit("accent", map[string]string{"color": color}); err != nil {
+						if err := NewAppEvents(wv.Bridge()).Accent(AccentEvent{Color: color}); err != nil {
 							statusState.Set("Emit error: " + err.Error())
 							return
 						}
-						statusState.Set("Emitted accent " + color)
+						statusState.Set("Emitted accent " + string(color))
 					})
 					toolbarBtn(c, "Snapshot", false, func() {
 						if wv == nil {
@@ -245,29 +256,8 @@ func main() {
 				},
 			},
 			InitBridge: func(br *bridge.Bridge) {
-				bridge.BindFunc(br, "greet", func(_ context.Context, req greetReq) (greetResp, error) {
-					name := req.Name
-					if name == "" {
-						name = "World"
-					}
-					statusState.Set("Handled greet(" + name + ")")
-					return greetResp{
-						Message: "Hello, " + name + " from Go!",
-						Engine:  info.Engine,
-					}, nil
-				})
-				bridge.BindFunc(br, "increment", func(_ context.Context, req incReq) (incResp, error) {
-					delta := req.Delta
-					if delta == 0 {
-						delta = 1
-					}
-					next := counter.Add(delta)
-					statusState.Set(fmt.Sprintf("Counter updated to %d", next))
-					return incResp{Value: next}, nil
-				})
-				bridge.OnEvent(br, "telemetry", func(_ context.Context, ev telemetryEvent) {
-					statusState.Set(fmt.Sprintf("JS event: %s", ev.Action))
-				})
+				BindAppHost(br, handler)
+				BindAppClientEvents(br, handler)
 			},
 		})
 		if err != nil {
